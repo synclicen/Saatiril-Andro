@@ -94,11 +94,16 @@ export type AppTab = 'admin' | 'mc' | 'operator'
 // BUG #8 (audit-electron-side): raised from 200 → 500. At 200 the admin couldn't
 // scroll back to verify photos of students photographed earlier than the last
 // 200 in a 4000+ participant ceremony (the first ~3800 were invisible in the
-// gallery by the end). 500 entries × 2 photos × ~100KB ≈ 100MB — acceptable
-// for a ceremony laptop with 8GB+ RAM. Beyond the in-memory cap, the admin can
-// still verify via the file explorer on disk (disk saves are uncapped). After
-// an app restart, BUG #7's LazyThumbnail rehydrates the last 500 from disk.
-const MAX_PHOTO_HISTORY_IN_MEMORY = 500
+// gallery by the end). 
+//
+// POST-0d8153a RE-TUNE (1000-pax event audit): lowered 500 → 30. The native
+// DSLR resolution upgrade made each photo 3–6 MB (was ~100 KB). At 500 × 2 × 6 MB
+// ≈ 6 GB the renderer OOM-crashes around capture ~165. The gallery only RENDERS
+// the last 30 anyway (admin-dashboard.tsx renderPhotoGallery slice(-30)), so
+// lowering the in-memory cap to 30 loses no visible functionality. Disk saves
+// remain UNCAPPED — the full photo set lives on disk and rehydrates via
+// LazyThumbnail after a restart. 30 × 2 × 6 MB ≈ 360 MB — safe for 8 GB RAM.
+const MAX_PHOTO_HISTORY_IN_MEMORY = 30
 
 // ─── Frame storage: separate localStorage keys for frame base64 data ──────────
 // Frame data can be 500KB-2MB and must survive page reloads.

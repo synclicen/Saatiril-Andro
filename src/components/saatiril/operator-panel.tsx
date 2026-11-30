@@ -2743,60 +2743,79 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
           // Draw the photo to canvas + feed into capture pipeline
           const img = new Image()
           img.onload = async () => {
-            // Decode guard: a broken image can fire onload with nothing
-            // drawable — capturing it would save the black canvas prefill.
-            // Not ready → let the next poll retry (never mark processed).
-            if (!img.naturalWidth || !img.naturalHeight) {
-              setHotFolderStatus(`Menunggu foto utuh: ${newest.filename}…`)
-              hotFolderImportingRef.current = false
-              return
+            // POST-0d8153a SAFETY (1000-pax event audit): the entire body is
+            // wrapped in try/finally so hotFolderImportingRef is ALWAYS released
+            // — even if toDataURL / emitLocal / saveProjectsToStorageNow throws
+            // (OOM, quota, encoding error). Without this, a single throw
+            // permanently freezes the hot-folder watcher (hotFolderImportingRef
+            // stays true → every 500ms poll skips → no further photos import →
+            // event stops dead at participant N). The finally also defensively
+            // resets isCapturingRef in case handleHotFolderCapture set it but
+            // finalizeCapture threw before finishCapture could clear it.
+            try {
+              // Decode guard: a broken image can fire onload with nothing
+              // drawable — capturing it would save the black canvas prefill.
+              // Not ready → let the next poll retry (never mark processed).
+              if (!img.naturalWidth || !img.naturalHeight) {
+                setHotFolderStatus(`Menunggu foto utuh: ${newest.filename}…`)
+                return
+              }
+              const canvas = canvasRef.current
+              if (!canvas) return
+              // Compute the centre-crop to the target aspect ratio FIRST, then set
+              // the canvas to the crop's NATIVE dimensions — this preserves FULL
+              // DSLR sensor detail (no downscale). A Canon 750D 6000×4000 cropped
+              // to 2:3 portrait = 2667×4000 (10.6 MP) → JPEG 0.97 ≈ 3–6 MB, true
+              // professional print quality. Capped at HOTFOLDER_MAX_WIDTH only for
+              // extreme >50 MP cameras.
+              const imgRatio = img.naturalWidth / img.naturalHeight
+              let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight
+              if (imgRatio > aspectRatio) {
+                sw = img.naturalHeight * aspectRatio
+                sx = (img.naturalWidth - sw) / 2
+              } else {
+                sh = img.naturalWidth / aspectRatio
+                sy = (img.naturalHeight - sh) / 2
+              }
+              let targetWidth = Math.round(sw)
+              let targetHeight = Math.round(sh)
+              if (targetWidth > HOTFOLDER_MAX_WIDTH) {
+                targetHeight = Math.round(HOTFOLDER_MAX_WIDTH / aspectRatio)
+                targetWidth = HOTFOLDER_MAX_WIDTH
+              }
+              canvas.width = targetWidth
+              canvas.height = targetHeight
+              const ctx = canvas.getContext('2d')
+              if (!ctx) return
+              enableHighQualityCapture(ctx)
+              ctx.fillStyle = '#000000'
+              ctx.fillRect(0, 0, targetWidth, targetHeight)
+              // Apply CSS filter (studio, cinematic, pro, etc.) — same as webcam
+              if (cssFilter !== 'none') ctx.filter = cssFilter
+              ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight)
+              ctx.filter = 'none'
+              // Sharpen the DSLR frame at full native resolution for crisp,
+              // professional output (the unsharp pass scales with resolution,
+              // so 10.6 MP gets the same crisp edge boost as 2 MP).
+              applyCaptureSharpening(ctx, canvas)
+              // Feed into the hot folder capture pipeline — adds frame overlay
+              // + calls finalizeCapture (saves with participant name).
+              handleHotFolderCaptureRef.current()
+              setHotFolderLastFile(newest.filename)
+              // Update baseline so this file doesn't trigger again
+              hotFolderBaselineMtimeRef.current = newest.mtime
+              setHotFolderStatus('Imported ✓ — waiting for next...')
+            } catch (err) {
+              console.error('[Hot Folder] Capture pipeline threw — resetting refs to unblock the next capture:', err)
+              // Defensive: finalizeCapture → finishCapture is the normal clear
+              // path; if it threw, release isCapturingRef here so the operator
+              // can still capture the next student instead of being wedged.
+              isCapturingRef.current = false
+            } finally {
+              // ALWAYS release the importing lock after the cooldown, even on
+              // throw — the watcher's poll guard depends on this.
+              setTimeout(() => { hotFolderImportingRef.current = false }, 1500)
             }
-            const canvas = canvasRef.current
-            if (!canvas) { hotFolderImportingRef.current = false; return }
-            // Compute the centre-crop to the target aspect ratio FIRST, then set
-            // the canvas to the crop's NATIVE dimensions — this preserves FULL
-            // DSLR sensor detail (no downscale). A Canon 750D 6000×4000 cropped
-            // to 2:3 portrait = 2667×4000 (10.6 MP) → JPEG 0.97 ≈ 3–6 MB, true
-            // professional print quality. Capped at HOTFOLDER_MAX_WIDTH only for
-            // extreme >50 MP cameras.
-            const imgRatio = img.naturalWidth / img.naturalHeight
-            let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight
-            if (imgRatio > aspectRatio) {
-              sw = img.naturalHeight * aspectRatio
-              sx = (img.naturalWidth - sw) / 2
-            } else {
-              sh = img.naturalWidth / aspectRatio
-              sy = (img.naturalHeight - sh) / 2
-            }
-            let targetWidth = Math.round(sw)
-            let targetHeight = Math.round(sh)
-            if (targetWidth > HOTFOLDER_MAX_WIDTH) {
-              targetHeight = Math.round(HOTFOLDER_MAX_WIDTH / aspectRatio)
-              targetWidth = HOTFOLDER_MAX_WIDTH
-            }
-            canvas.width = targetWidth
-            canvas.height = targetHeight
-            const ctx = canvas.getContext('2d')
-            if (!ctx) { hotFolderImportingRef.current = false; return }
-            enableHighQualityCapture(ctx)
-            ctx.fillStyle = '#000000'
-            ctx.fillRect(0, 0, targetWidth, targetHeight)
-            // Apply CSS filter (studio, cinematic, pro, etc.) — same as webcam
-            if (cssFilter !== 'none') ctx.filter = cssFilter
-            ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight)
-            ctx.filter = 'none'
-            // Sharpen the DSLR frame at full native resolution for crisp,
-            // professional output (the unsharp pass scales with resolution,
-            // so 10.6 MP gets the same crisp edge boost as 2 MP).
-            applyCaptureSharpening(ctx, canvas)
-            // Feed into the hot folder capture pipeline — adds frame overlay
-            // + calls finalizeCapture (saves with participant name).
-            handleHotFolderCaptureRef.current()
-            setHotFolderLastFile(newest.filename)
-            // Update baseline so this file doesn't trigger again
-            hotFolderBaselineMtimeRef.current = newest.mtime
-            setHotFolderStatus('Imported ✓ — waiting for next...')
-            setTimeout(() => { hotFolderImportingRef.current = false }, 1500)
           }
           img.onerror = () => {
             console.warn('[Hot Folder] Failed to load image:', newest.filename)

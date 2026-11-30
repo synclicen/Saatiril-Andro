@@ -18,7 +18,7 @@ import crypto from 'crypto'
 
 // ─── Configuration ─────────────────────────────────────────────────────────
 const PORT = 3003
-const MAX_HTTP_BUFFER = 20e6 // 20MB — supports dual-channel photo bursts (4 × ~3MB base64)
+const MAX_HTTP_BUFFER = 50e6 // 50MB — native DSLR photos (3-6MB each) in dual-mode bursts
 const PING_INTERVAL = 5000   // 5s — aggressive ping for crowded WiFi (was 10s)
 const PING_TIMEOUT = 15000   // 15s — fail faster when device unreachable (was 20s)
 const MAX_CONNECTIONS = 10   // Max concurrent clients (admin + 2×MC + 2×OP + buffer)

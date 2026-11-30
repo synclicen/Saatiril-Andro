@@ -337,6 +337,22 @@ let pendingSessionPasswordHash: string | null = null
 function queueEvent(event: string, data: any) {
   // Only queue critical events
   if (!CRITICAL_EVENTS.has(event)) return
+
+  // POST-0d8153a SAFETY (1000-pax event audit): strip photo base64 from
+  // PHOTOS_SAVED before queueing. Photos are now 3–6 MB each (native DSLR
+  // resolution). Queuing 10000 of them would hold ~50 GB in the renderer
+  // heap → OOM crash after ~250 queued events (a 5-min WiFi outage).
+  // The photo is ALREADY saved to the operator's local disk (Electron
+  // save-photo IPC fires before emitLocal). The admin will miss the gallery
+  // entry for any photo captured during the outage, but the FILE exists on
+  // the operator's disk and can be consolidated post-event. Re-sending 5 MB
+  // photos over a flaky reconnect is worse than dropping the gallery entry.
+  let queuedData = data
+  if (event === 'PHOTOS_SAVED' && data && Array.isArray(data.photos) && data.photos.length > 0) {
+    queuedData = { ...data, photos: [], photosStrippedForQueue: true }
+    console.warn(`[SAATIRIL] Queued PHOTOS_SAVED with photos stripped (operator disk has the file): student=${data.student?.id ?? '?'} ch=${data.channel}`)
+  }
+
   if (eventQueue.length >= MAX_QUEUE_SIZE) {
     // Remove oldest non-critical event
     const oldestIdx = eventQueue.findIndex(e => !CRITICAL_EVENTS.has(e.event))
@@ -347,7 +363,7 @@ function queueEvent(event: string, data: any) {
       eventQueue.shift()
     }
   }
-  eventQueue.push({ event, data, timestamp: Date.now(), retries: 0 })
+  eventQueue.push({ event, data: queuedData, timestamp: Date.now(), retries: 0 })
   console.log(`[SAATIRIL] Queued critical event: ${event} (queue: ${eventQueue.length})`)
 }
 

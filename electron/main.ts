@@ -32,7 +32,7 @@ import { readCompleteJpeg } from './hotFolder'
 // ─── Configuration ─────────────────────────────────────────────────────────
 const DEFAULT_HTTP_PORT = 3000
 const DEFAULT_SOCKET_PORT = 3003
-const MAX_HTTP_BUFFER = 20e6 // 20MB for large photo payloads
+const MAX_HTTP_BUFFER = 50e6 // 50MB — native DSLR photos (3-6MB each) in dual-mode bursts
 const isDev = process.env.SAATIRIL_DEV === '1'
 
 // ─── GitHub Releases (for APK/Portable download) ───────────────────────────
