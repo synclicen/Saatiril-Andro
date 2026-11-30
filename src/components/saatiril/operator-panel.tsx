@@ -425,15 +425,19 @@ const PRESET_FILTERS: Record<string, string> = {
 }
 
 // ─── High-quality capture helpers (FULL HD professional output) ─────────────
-// JPEG quality 0.96 preserves fine detail (skin texture, fabric weave, cap
-// tassels) without ballooning file size — a 1920×1440 frame at 0.96 is ~400–
-// 800 KB vs the old 0.95 (~100–200 KB) which showed visible banding and
-// looked "compressed". Pair with imageSmoothingQuality='high' for Lanczos-
-// grade resampling. DSLR hot-folder photos are drawn into a 2400-wide canvas
-// (3.8 MP at 2:3) to preserve more of the native sensor detail.
-const CAPTURE_JPEG_QUALITY = 0.96
-const CAPTURE_TARGET_WIDTH = 1920       // webcam / capture-card — FULL HD
-const HOTFOLDER_TARGET_WIDTH = 2400     // DSLR — preserve more sensor detail
+// JPEG quality 0.97 preserves maximum fine detail (skin texture, fabric
+// weave, cap tassels, diploma text). A 1920×1440 webcam/capture-card frame at
+// 0.97 is ~600 KB–1 MB (the hardware limit at FULL HD). A native 6000×4000
+// DSLR crop at 2:3 (2667×4000 = 10.6 MP) is ~3–6 MB — true professional print
+// quality. Pair with imageSmoothingQuality='high' for Lanczos resampling.
+const CAPTURE_JPEG_QUALITY = 0.97
+const CAPTURE_TARGET_WIDTH = 1920       // webcam / capture-card — FULL HD (hardware limit)
+// DSLR hot-folder: preserve FULL NATIVE sensor resolution after centre-crop.
+// A Canon 750D (6000×4000) cropped to 2:3 portrait = 2667×4000 (10.6 MP) —
+// well under the cap, so native detail is preserved. HOTFOLDER_MAX_WIDTH only
+// guards against extreme cameras (>50 MP medium-format) that would blow up
+// canvas memory (~96 MB per 6000×4000 RGBA + same again for the sharpen temp).
+const HOTFOLDER_MAX_WIDTH = 5000
 
 // Mild unsharp-mask convolution for a crisp, professional look. Applied AFTER
 // the drawImage + preset filter, BEFORE the frame overlay. Implemented as an
@@ -458,7 +462,7 @@ function enableHighQualityCapture(ctx: CanvasRenderingContext2D): CanvasRenderin
  * Apply a mild sharpening pass to the current canvas content. Uses a temp
  * canvas because a canvas cannot be both the source and destination of a
  * filtered drawImage. No-op if the SVG filter is unsupported (older builds) —
- * the high-quality smoothing + 0.96 JPEG already deliver a major upgrade.
+ * the high-quality smoothing + 0.97 JPEG already deliver a major upgrade.
  */
 function applyCaptureSharpening(ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement): void {
   try {
@@ -2749,16 +2753,12 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
             }
             const canvas = canvasRef.current
             if (!canvas) { hotFolderImportingRef.current = false; return }
-            // Preserve more DSLR sensor detail — draw into a 2400-wide canvas
-            // (capped at the source native width so small images aren't upscaled).
-            const targetWidth = Math.min(img.naturalWidth, HOTFOLDER_TARGET_WIDTH)
-            const targetHeight = Math.round(targetWidth / aspectRatio)
-            canvas.width = targetWidth
-            canvas.height = targetHeight
-            const ctx = canvas.getContext('2d')
-            if (!ctx) { hotFolderImportingRef.current = false; return }
-            enableHighQualityCapture(ctx)
-            // Draw image with center-crop (same logic as webcam capture)
+            // Compute the centre-crop to the target aspect ratio FIRST, then set
+            // the canvas to the crop's NATIVE dimensions — this preserves FULL
+            // DSLR sensor detail (no downscale). A Canon 750D 6000×4000 cropped
+            // to 2:3 portrait = 2667×4000 (10.6 MP) → JPEG 0.97 ≈ 3–6 MB, true
+            // professional print quality. Capped at HOTFOLDER_MAX_WIDTH only for
+            // extreme >50 MP cameras.
             const imgRatio = img.naturalWidth / img.naturalHeight
             let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight
             if (imgRatio > aspectRatio) {
@@ -2768,15 +2768,26 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
               sh = img.naturalWidth / aspectRatio
               sy = (img.naturalHeight - sh) / 2
             }
+            let targetWidth = Math.round(sw)
+            let targetHeight = Math.round(sh)
+            if (targetWidth > HOTFOLDER_MAX_WIDTH) {
+              targetHeight = Math.round(HOTFOLDER_MAX_WIDTH / aspectRatio)
+              targetWidth = HOTFOLDER_MAX_WIDTH
+            }
+            canvas.width = targetWidth
+            canvas.height = targetHeight
+            const ctx = canvas.getContext('2d')
+            if (!ctx) { hotFolderImportingRef.current = false; return }
+            enableHighQualityCapture(ctx)
             ctx.fillStyle = '#000000'
             ctx.fillRect(0, 0, targetWidth, targetHeight)
             // Apply CSS filter (studio, cinematic, pro, etc.) — same as webcam
             if (cssFilter !== 'none') ctx.filter = cssFilter
             ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight)
             ctx.filter = 'none'
-            // Sharpen the DSLR frame — centre-cropped + downscaled from
-            // 6000×4000 deserves an unsharp pass so the saved photo reads as
-            // professional, not soft.
+            // Sharpen the DSLR frame at full native resolution for crisp,
+            // professional output (the unsharp pass scales with resolution,
+            // so 10.6 MP gets the same crisp edge boost as 2 MP).
             applyCaptureSharpening(ctx, canvas)
             // Feed into the hot folder capture pipeline — adds frame overlay
             // + calls finalizeCapture (saves with participant name).
