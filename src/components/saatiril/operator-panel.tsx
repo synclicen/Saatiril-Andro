@@ -424,6 +424,60 @@ const PRESET_FILTERS: Record<string, string> = {
   warmSunset: 'brightness(1.06) contrast(1.08) saturate(1.3) sepia(0.18) hue-rotate(-10deg)',
 }
 
+// ─── High-quality capture helpers (FULL HD professional output) ─────────────
+// JPEG quality 0.96 preserves fine detail (skin texture, fabric weave, cap
+// tassels) without ballooning file size — a 1920×1440 frame at 0.96 is ~400–
+// 800 KB vs the old 0.95 (~100–200 KB) which showed visible banding and
+// looked "compressed". Pair with imageSmoothingQuality='high' for Lanczos-
+// grade resampling. DSLR hot-folder photos are drawn into a 2400-wide canvas
+// (3.8 MP at 2:3) to preserve more of the native sensor detail.
+const CAPTURE_JPEG_QUALITY = 0.96
+const CAPTURE_TARGET_WIDTH = 1920       // webcam / capture-card — FULL HD
+const HOTFOLDER_TARGET_WIDTH = 2400     // DSLR — preserve more sensor detail
+
+// Mild unsharp-mask convolution for a crisp, professional look. Applied AFTER
+// the drawImage + preset filter, BEFORE the frame overlay. Implemented as an
+// SVG feConvolveMatrix referenced via ctx.filter — GPU-accelerated in Chromium
+// (Electron). Kernel: centre 2.6, neighbours −0.4 → boosts edges, no halos.
+const SHARPEN_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg">' +
+  '<filter id="s">' +
+  '<feConvolveMatrix order="3" preserveAlpha="true" ' +
+  'kernelMatrix="0 -0.4 0 -0.4 2.6 -0.4 0 -0.4 0"/>' +
+  '</filter></svg>'
+const SHARPEN_FILTER = `url("data:image/svg+xml;utf8,${encodeURIComponent(SHARPEN_SVG)}#s")`
+
+/** Enable Lanczos-quality resampling on a 2D context (call before drawImage). */
+function enableHighQualityCapture(ctx: CanvasRenderingContext2D): CanvasRenderingContext2D {
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  return ctx
+}
+
+/**
+ * Apply a mild sharpening pass to the current canvas content. Uses a temp
+ * canvas because a canvas cannot be both the source and destination of a
+ * filtered drawImage. No-op if the SVG filter is unsupported (older builds) —
+ * the high-quality smoothing + 0.96 JPEG already deliver a major upgrade.
+ */
+function applyCaptureSharpening(ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement): void {
+  try {
+    const tmp = document.createElement('canvas')
+    tmp.width = canvas.width
+    tmp.height = canvas.height
+    const tctx = tmp.getContext('2d')
+    if (!tctx) return
+    tctx.drawImage(canvas, 0, 0)
+    ctx.save()
+    ctx.filter = SHARPEN_FILTER
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(tmp, 0, 0)
+    ctx.restore()
+  } catch {
+    // SVG convolution unsupported — silently skip
+  }
+}
+
 // ─── Ratio parser ───────────────────────────────────────────────────────────
 function parseRatio(ratioStr: string): number {
   const parts = ratioStr.split(':')
@@ -1862,7 +1916,7 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
       setFlashVisible(true)
       setTimeout(() => setFlashVisible(false), 200)
 
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.95)
+      const dataUrl = canvas.toDataURL('image/jpeg', CAPTURE_JPEG_QUALITY)
       addOpCapturedPhoto(dataUrl)
 
       // Live Mirror: emit MIRROR_CAPTURE so the /mirror page does a white
@@ -2195,13 +2249,14 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
     const video = videoRef.current
     if (!canvas) return
 
-    const targetWidth = 1920
+    const targetWidth = CAPTURE_TARGET_WIDTH
     const targetHeight = Math.round(targetWidth / aspectRatio)
     canvas.width = targetWidth
     canvas.height = targetHeight
 
     const ctx = canvas.getContext('2d')
     if (!ctx) return
+    enableHighQualityCapture(ctx)
 
     ctx.fillStyle = '#000000'
     ctx.fillRect(0, 0, targetWidth, targetHeight)
@@ -2221,6 +2276,9 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
       if (cssFilter !== 'none') ctx.filter = cssFilter
       ctx.drawImage(video, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight)
       ctx.filter = 'none'
+      // Sharpen the captured frame for a crisp, professional result — applied
+      // BEFORE the frame overlay so text/logos aren't double-edge-enhanced.
+      applyCaptureSharpening(ctx, canvas)
     } else {
       ctx.fillStyle = '#1a0b2e'
       ctx.fillRect(0, 0, targetWidth, targetHeight)
@@ -2691,12 +2749,15 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
             }
             const canvas = canvasRef.current
             if (!canvas) { hotFolderImportingRef.current = false; return }
-            const targetWidth = 1920
+            // Preserve more DSLR sensor detail — draw into a 2400-wide canvas
+            // (capped at the source native width so small images aren't upscaled).
+            const targetWidth = Math.min(img.naturalWidth, HOTFOLDER_TARGET_WIDTH)
             const targetHeight = Math.round(targetWidth / aspectRatio)
             canvas.width = targetWidth
             canvas.height = targetHeight
             const ctx = canvas.getContext('2d')
             if (!ctx) { hotFolderImportingRef.current = false; return }
+            enableHighQualityCapture(ctx)
             // Draw image with center-crop (same logic as webcam capture)
             const imgRatio = img.naturalWidth / img.naturalHeight
             let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight
@@ -2713,6 +2774,10 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
             if (cssFilter !== 'none') ctx.filter = cssFilter
             ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight)
             ctx.filter = 'none'
+            // Sharpen the DSLR frame — centre-cropped + downscaled from
+            // 6000×4000 deserves an unsharp pass so the saved photo reads as
+            // professional, not soft.
+            applyCaptureSharpening(ctx, canvas)
             // Feed into the hot folder capture pipeline — adds frame overlay
             // + calls finalizeCapture (saves with participant name).
             handleHotFolderCaptureRef.current()

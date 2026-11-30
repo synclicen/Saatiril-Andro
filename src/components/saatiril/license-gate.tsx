@@ -67,6 +67,8 @@ export function LicenseGate({ onLicenseValid }: Props) {
   // ── Check license status on mount ──────────────────────────────────────
   useEffect(() => {
     // If not in Electron with IPC, bypass license check immediately
+    // (browser / Android WebView — licensing is enforced by the Android app,
+    //  or the server, not by this gate).
     if (!isElectronWithIPC) {
       if (!validatedRef.current) {
         validatedRef.current = true
@@ -76,18 +78,21 @@ export function LicenseGate({ onLicenseValid }: Props) {
       return
     }
 
-    // In Electron — check license status via IPC
+    // In Electron — check license status via IPC. The license is ENFORCED:
+    // an invalid / expired license shows the activation form and BLOCKS the
+    // app until a valid activation code is entered.
     checkStatus()
 
-    // ── Safety timeout: if license check hangs, bypass after 5 seconds ──
+    // ── Safety timeout: if the IPC call genuinely hangs (broken main
+    //    process, corrupted license file), show a retry-able error after
+    //    15 s. We do NOT bypass — bypassing would defeat the 1-month limit.
     const safetyTimer = setTimeout(() => {
-      console.warn('[SAATIRIL LICENSE] License check timed out after 5s — bypassing')
       if (!validatedRef.current) {
-        validatedRef.current = true
-        onLicenseValid()
+        console.warn('[SAATIRIL LICENSE] License check timed out after 15s — showing error')
+        setError('Pemeriksaan lisensi timeout. Pastikan aplikasi berjalan normal, lalu coba lagi.')
+        setLoading(false)
       }
-      setLoading(false)
-    }, 500)
+    }, 15000)
 
     return () => clearTimeout(safetyTimer)
   }, [])
@@ -97,6 +102,7 @@ export function LicenseGate({ onLicenseValid }: Props) {
       const api = window.saatirilAPI
       const result = await api!.getLicenseStatus()
       setStatus(result)
+      setError(null)
 
       if (result.isValid && !result.isGracePeriod) {
         // Fully licensed — auto-proceed after brief delay
@@ -104,21 +110,15 @@ export function LicenseGate({ onLicenseValid }: Props) {
           validatedRef.current = true
           setTimeout(() => onLicenseValid(), 300)
         }
-      } else if (!result.isValid) {
-        // License is invalid — bypass immediately (no activation form shown)
-        // The app works regardless (license is informational, not blocking)
-        if (!validatedRef.current) {
-          validatedRef.current = true
-          onLicenseValid()
-        }
       }
+      // ── When result.isValid === false: do NOT bypass. ──
+      // The app stays on this gate; the activation UI below renders with
+      // the real Machine ID + expiry info, and the user must enter a valid
+      // activation code to proceed. This is what enforces the 1-month limit.
     } catch (err) {
       console.error('[SAATIRIL LICENSE] Failed to check status:', err)
-      // On error, bypass license — don't block the app
-      if (!validatedRef.current) {
-        validatedRef.current = true
-        onLicenseValid()
-      }
+      // On IPC error, show the error + a retry affordance. Do NOT bypass.
+      setError('Gagal memeriksa lisensi. Pastikan aplikasi desktop berjalan dengan benar.')
     } finally {
       setLoading(false)
     }
