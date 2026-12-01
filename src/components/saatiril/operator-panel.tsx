@@ -138,7 +138,25 @@ const EOS_CROP_MIN_FRACTION = 0.2
 // the strip scrolls it) and must not bring the black margins back; a real
 // layout change, in turn, is proposed again every second and applies after
 // this many seconds.
-const EOS_CROP_CONFIRM_PAIRS = 6
+const EOS_CROP_CONFIRM_PAIRS = 3
+
+// ── Brightness-based display area fallback ─────────────────────────────────
+// The motion-based detector (detectEosDisplayArea) is the primary method — it
+// finds the live area by what CHANGES between two frames (camera noise). But
+// it fails when (a) the scene is very still, (b) JPEG compression at q:v 5
+// smoothed the noise to < 1 luminance diff, or (c) the camera is in a low-noise
+// mode. In those cases the crop is never detected → black margins stay on
+// screen forever.
+//
+// The fallback: find the bounding box of NON-PURE-BLACK pixels in a single
+// frame. The black margins in EOS Utility / Imaging Edge are truly black
+// (RGB 0,0,0 — empty window background, not rendered). The live area, even in
+// a dark scene, has camera noise that makes pixels > 0. A threshold of 4
+// distinguishes them without zooming into a dark scene's subject (the old
+// brightness approach's flaw — it used a higher threshold and misread dark
+// scene pixels as margins). Only used when motion fails AND no crop is stored
+// yet — once a motion-based crop is established, it persists.
+const EOS_BRIGHTNESS_THRESHOLD = 4
 
 /** Draws the current live frame onto the comparison grid. */
 function sampleEosFrame(img: HTMLImageElement): EosFrameSample | null {
@@ -221,6 +239,43 @@ function detectEosDisplayArea(prev: EosFrameSample, cur: EosFrameSample): EosCro
   // a sliver means the detection ran on a frame pair without a live picture
   if (sw < cur.nw * EOS_CROP_MIN_FRACTION || sh < cur.nh * EOS_CROP_MIN_FRACTION) return null
   return { sx, sy, sw, sh, nw: cur.nw, nh: cur.nh }
+}
+
+/**
+ * Brightness-based display area detection (FALLBACK).
+ *
+ * Finds the bounding box of non-pure-black pixels in a single frame. The black
+ * margins in EOS Utility / Imaging Edge are truly black (RGB 0,0,0); the live
+ * area has camera noise (luminance > 0) even in dark scenes. Threshold of 4
+ * separates them without zooming into a dark scene's subject.
+ *
+ * Used only when motion detection returns null AND no crop is stored yet —
+ * gets the initial crop when the scene is too still for motion detection.
+ */
+function detectEosDisplayAreaByBrightness(sample: EosFrameSample): EosCrop {
+  const { w, h, lum, nw, nh } = sample
+  let minX = w, minY = h, maxX = -1, maxY = -1
+  for (let y = 0; y < h; y++) {
+    const row = y * w
+    for (let x = 0; x < w; x++) {
+      if (lum[row + x] > EOS_BRIGHTNESS_THRESHOLD) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  if (maxX < 0) return null // completely black frame — nothing to crop to
+  const sx = Math.max(0, Math.floor((minX / w) * nw))
+  const sy = Math.max(0, Math.floor((minY / h) * nh))
+  const sw = Math.max(1, Math.min(nw - sx, Math.ceil(((maxX - minX + 1) / w) * nw)))
+  const sh = Math.max(1, Math.min(nh - sy, Math.ceil(((maxY - minY + 1) / h) * nh)))
+  // the live area covers (almost) the whole window → nothing worth trimming
+  if (sw >= nw * 0.98 && sh >= nh * 0.98) return null
+  // a sliver means noise in a tiny region (a cursor, a status dot) — reject
+  if (sw < nw * EOS_CROP_MIN_FRACTION || sh < nh * EOS_CROP_MIN_FRACTION) return null
+  return { sx, sy, sw, sh, nw, nh }
 }
 
 /** Positions the live image so the cropped picture area fills the frame (cover). */
@@ -2458,9 +2513,30 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
         eosAreaMemoryRef.current = []
         setEosCrop(null)
       }
+      // Brightness fallback works on a single frame — seed the crop immediately
+      // on the first sample (motion detection needs TWO frames + 1s interval,
+      // but the operator shouldn't stare at black margins for 1.3 seconds).
+      // If the first frame is still black (stream warming up), this returns
+      // null and the next sample retries.
+      if (!eosCropRef.current) {
+        const brightnessArea = detectEosDisplayAreaByBrightness(cur)
+        if (brightnessArea) applyEosCrop(brightnessArea)
+      }
       return
     }
     applyEosCrop(detectEosDisplayArea(prev, cur))
+    // ── Brightness fallback ───────────────────────────────────────────────
+    // If motion detection returned null (still scene, JPEG-smoothed noise, or
+    // low-noise camera mode) AND no crop is stored yet, try brightness-based
+    // detection. This finds the non-pure-black bounding box — the live area
+    // has camera noise (> 0 luminance) even when still, while the black
+    // margins are truly black (0,0,0). Once a motion-based crop is established,
+    // it persists (applyEosCrop(null) keeps the last good area) — the fallback
+    // only seeds the INITIAL crop when motion can't.
+    if (!eosCropRef.current) {
+      const brightnessArea = detectEosDisplayAreaByBrightness(cur)
+      if (brightnessArea) applyEosCrop(brightnessArea)
+    }
   }, [applyEosCrop])
 
   useEffect(() => {
