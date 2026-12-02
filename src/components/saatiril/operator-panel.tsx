@@ -140,7 +140,7 @@ const EOS_CROP_MIN_FRACTION = 0.2
 // this many seconds.
 const EOS_CROP_CONFIRM_PAIRS = 3
 
-// ── Brightness-based display area fallback ─────────────────────────────────
+// ── Variance-based display area fallback ───────────────────────────────────
 // The motion-based detector (detectEosDisplayArea) is the primary method — it
 // finds the live area by what CHANGES between two frames (camera noise). But
 // it fails when (a) the scene is very still, (b) JPEG compression at q:v 5
@@ -148,15 +148,25 @@ const EOS_CROP_CONFIRM_PAIRS = 3
 // mode. In those cases the crop is never detected → black margins stay on
 // screen forever.
 //
-// The fallback: find the bounding box of NON-PURE-BLACK pixels in a single
-// frame. The black margins in EOS Utility / Imaging Edge are truly black
-// (RGB 0,0,0 — empty window background, not rendered). The live area, even in
-// a dark scene, has camera noise that makes pixels > 0. A threshold of 4
-// distinguishes them without zooming into a dark scene's subject (the old
-// brightness approach's flaw — it used a higher threshold and misread dark
-// scene pixels as margins). Only used when motion fails AND no crop is stored
-// yet — once a motion-based crop is established, it persists.
-const EOS_BRIGHTNESS_THRESHOLD = 4
+// The fallback: find the bounding box of HIGH-VARIANCE columns/rows in a
+// single frame. Black margins (including JPEG-noisy ones) have uniform
+// luminance → low per-column variance. Image content — even a dark scene —
+// has varying detail → high variance. This is strictly more robust than a
+// fixed brightness threshold: JPEG compression at q:v 5 lifts "black" bars to
+// luminance 1-3 (breaking a threshold of 4), but the bar's per-column RANGE
+// stays ≤ 3 (uniform noise), while image content's range is 10+.
+//
+// CRITICAL for the rotated-portrait case (Sony 16:9 rotated clockwise →
+// pillarboxed: black bars left + right, image in centre): the bar columns
+// have low range, the centre columns have high range → the bounding box
+// correctly finds the centre strip. A brightness threshold would either miss
+// a dark scene (threshold too high) or include the JPEG-noisy bars (threshold
+// too low).
+const EOS_VARIANCE_THRESHOLD = 8  // JPEG noise in bars = range ≤ 3; image content = range 10+
+// How many consecutive 1 Hz samples must be PURE BLACK (max luminance ≤ 2)
+// before the stream is declared dead and the FFmpeg capture is auto-restarted.
+// 5 seconds covers a transient stall; longer would lose the operator's trust.
+const EOS_BLACK_FRAME_RESTART = 5
 
 /** Draws the current live frame onto the comparison grid. */
 function sampleEosFrame(img: HTMLImageElement): EosFrameSample | null {
@@ -242,38 +252,55 @@ function detectEosDisplayArea(prev: EosFrameSample, cur: EosFrameSample): EosCro
 }
 
 /**
- * Brightness-based display area detection (FALLBACK).
+ * Variance-based display area detection (FALLBACK — more robust than brightness).
  *
- * Finds the bounding box of non-pure-black pixels in a single frame. The black
- * margins in EOS Utility / Imaging Edge are truly black (RGB 0,0,0); the live
- * area has camera noise (luminance > 0) even in dark scenes. Threshold of 4
- * separates them without zooming into a dark scene's subject.
+ * Finds the bounding box of columns/rows whose luminance RANGE exceeds the
+ * JPEG-noise floor. Black margins (even JPEG-noisy ones) have uniform luminance
+ * → range ≤ 3. Image content — even a dark scene — has varying detail → range
+ * 10+. This correctly handles:
+ *   - Pillarboxed rotated content (black bars left/right, image in centre)
+ *   - Dark scenes (variance is relative, not absolute)
+ *   - JPEG q:v 5 noise in bars (uniform noise = low range, excluded)
  *
- * Used only when motion detection returns null AND no crop is stored yet —
- * gets the initial crop when the scene is too still for motion detection.
+ * Used when motion detection returns null AND no crop is stored yet.
  */
-function detectEosDisplayAreaByBrightness(sample: EosFrameSample): EosCrop {
+function detectEosDisplayAreaByVariance(sample: EosFrameSample): EosCrop {
   const { w, h, lum, nw, nh } = sample
-  let minX = w, minY = h, maxX = -1, maxY = -1
-  for (let y = 0; y < h; y++) {
-    const row = y * w
-    for (let x = 0; x < w; x++) {
-      if (lum[row + x] > EOS_BRIGHTNESS_THRESHOLD) {
-        if (x < minX) minX = x
-        if (x > maxX) maxX = x
-        if (y < minY) minY = y
-        if (y > maxY) maxY = y
-      }
+  // Per-column luminance range: high range = image content, low = bar
+  let minX = w, maxX = -1
+  for (let x = 0; x < w; x++) {
+    let mn = 255, mx = 0
+    for (let y = 0; y < h; y++) {
+      const v = lum[y * w + x]
+      if (v < mn) mn = v
+      if (v > mx) mx = v
+    }
+    if (mx - mn > EOS_VARIANCE_THRESHOLD) {
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
     }
   }
-  if (maxX < 0) return null // completely black frame — nothing to crop to
+  // Per-row luminance range
+  let minY = h, maxY = -1
+  for (let y = 0; y < h; y++) {
+    const row = y * w
+    let mn = 255, mx = 0
+    for (let x = 0; x < w; x++) {
+      const v = lum[row + x]
+      if (v < mn) mn = v
+      if (v > mx) mx = v
+    }
+    if (mx - mn > EOS_VARIANCE_THRESHOLD) {
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+    }
+  }
+  if (maxX < 0 || maxY < 0) return null // no content at all — completely black / uniform
   const sx = Math.max(0, Math.floor((minX / w) * nw))
   const sy = Math.max(0, Math.floor((minY / h) * nh))
   const sw = Math.max(1, Math.min(nw - sx, Math.ceil(((maxX - minX + 1) / w) * nw)))
   const sh = Math.max(1, Math.min(nh - sy, Math.ceil(((maxY - minY + 1) / h) * nh)))
-  // the live area covers (almost) the whole window → nothing worth trimming
-  if (sw >= nw * 0.98 && sh >= nh * 0.98) return null
-  // a sliver means noise in a tiny region (a cursor, a status dot) — reject
+  if (sw >= nw * 0.98 && sh >= nh * 0.98) return null // covers whole window → nothing to trim
   if (sw < nw * EOS_CROP_MIN_FRACTION || sh < nh * EOS_CROP_MIN_FRACTION) return null
   return { sx, sy, sw, sh, nw, nh }
 }
@@ -2455,6 +2482,10 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
   const eosPendingRef = useRef<{ area: EosArea; count: number } | null>(null)
   const eosAreaMemoryRef = useRef<EosArea[]>([])      // the last two distinct areas
   const eosPrevSampleRef = useRef<EosFrameSample | null>(null)
+  // Black-frame monitoring: counts consecutive pure-black samples. After
+  // EOS_BLACK_FRAME_RESTART, eosRestartRef.current() auto-restarts the capture.
+  const eosBlackFrameCountRef = useRef(0)
+  const eosRestartRef = useRef<(() => void) | null>(null)
 
   const applyEosCrop = useCallback((next: EosArea | null) => {
     const stored = eosCropRef.current
@@ -2503,6 +2534,32 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
     const prev = eosPrevSampleRef.current
     eosPrevSampleRef.current = cur
     if (!cur) return
+
+    // ── Stream health: detect pure-black frames (ffmpeg stalling / window hidden) ──
+    // A dark SCENE still has some brighter pixels (max luminance > 2). A
+    // pure-black frame (max ≤ 2) means gdigrab is producing nothing — the
+    // Imaging Edge window is occluded, minimized, or ffmpeg stalled. Count
+    // consecutive black frames; after EOS_BLACK_FRAME_RESTART (5s at 1Hz),
+    // auto-restart the capture so the operator doesn't have to click anything.
+    let maxLum = 0
+    const lumLen = cur.lum.length
+    for (let i = 0; i < lumLen; i++) {
+      if (cur.lum[i] > maxLum) {
+        maxLum = cur.lum[i]
+        if (maxLum > 2) break // early exit — frame has real content
+      }
+    }
+    if (maxLum <= 2) {
+      eosBlackFrameCountRef.current++
+      console.warn(`[EOS Live View] Pure-black frame (#${eosBlackFrameCountRef.current}/${EOS_BLACK_FRAME_RESTART}) — stream may be stalled`)
+      if (eosBlackFrameCountRef.current >= EOS_BLACK_FRAME_RESTART) {
+        eosBlackFrameCountRef.current = 0
+        eosRestartRef.current?.()
+      }
+      return // don't run crop detection on a black frame
+    }
+    eosBlackFrameCountRef.current = 0
+
     if (!prev || prev.nw !== cur.nw || prev.nh !== cur.nh) {
       // first sample, or the stream changed size (the window was resized):
       // nothing to compare yet — and a stored area of the old size is void
@@ -2513,29 +2570,27 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
         eosAreaMemoryRef.current = []
         setEosCrop(null)
       }
-      // Brightness fallback works on a single frame — seed the crop immediately
+      // Variance fallback works on a single frame — seed the crop immediately
       // on the first sample (motion detection needs TWO frames + 1s interval,
       // but the operator shouldn't stare at black margins for 1.3 seconds).
-      // If the first frame is still black (stream warming up), this returns
-      // null and the next sample retries.
+      // If the first frame is still warming up, this returns null and the next
+      // sample retries.
       if (!eosCropRef.current) {
-        const brightnessArea = detectEosDisplayAreaByBrightness(cur)
-        if (brightnessArea) applyEosCrop(brightnessArea)
+        const varianceArea = detectEosDisplayAreaByVariance(cur)
+        if (varianceArea) applyEosCrop(varianceArea)
       }
       return
     }
     applyEosCrop(detectEosDisplayArea(prev, cur))
-    // ── Brightness fallback ───────────────────────────────────────────────
+    // ── Variance fallback ────────────────────────────────────────────────
     // If motion detection returned null (still scene, JPEG-smoothed noise, or
-    // low-noise camera mode) AND no crop is stored yet, try brightness-based
-    // detection. This finds the non-pure-black bounding box — the live area
-    // has camera noise (> 0 luminance) even when still, while the black
-    // margins are truly black (0,0,0). Once a motion-based crop is established,
-    // it persists (applyEosCrop(null) keeps the last good area) — the fallback
-    // only seeds the INITIAL crop when motion can't.
+    // low-noise camera mode) AND no crop is stored yet, try variance-based
+    // detection. Finds high-variance columns/rows (image content) vs low-
+    // variance (black bars / JPEG-noisy margins). Once a motion-based crop is
+    // established, it persists (applyEosCrop(null) keeps the last good area).
     if (!eosCropRef.current) {
-      const brightnessArea = detectEosDisplayAreaByBrightness(cur)
-      if (brightnessArea) applyEosCrop(brightnessArea)
+      const varianceArea = detectEosDisplayAreaByVariance(cur)
+      if (varianceArea) applyEosCrop(varianceArea)
     }
   }, [applyEosCrop])
 
@@ -2618,6 +2673,37 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
       eosLiveViewOff('EOS Live View gagal — webcam aktif.')
     }
   }, [eosLiveViewOff, eosLiveViewOn, toast])
+
+  // ── Auto-restart: when the stream produces pure-black frames for too long
+  // (window occluded / minimized / ffmpeg stalled), runEosCropDetection calls
+  // eosRestartRef.current(). This stops the dead capture and starts a fresh
+  // one after a 1.5s cool-down — the operator doesn't have to click anything.
+  const restartEosCapture = useCallback(async () => {
+    const api = (window as any).saatirilAPI
+    console.warn('[EOS Live View] Stream black for too long — auto-restarting FFmpeg capture')
+    setHotFolderStatus('Stream hitam — memulai ulang live view...')
+    const flow = ++eosLiveViewFlowRef.current
+    await api?.ffmpegCaptureStop?.().catch(() => {})
+    eosLiveViewActiveRef.current = false
+    // Clear stale crop + black-frame counter so the fresh stream re-detects
+    eosCropRef.current = null
+    eosPendingRef.current = null
+    eosAreaMemoryRef.current = []
+    eosPrevSampleRef.current = null
+    eosBlackFrameCountRef.current = 0
+    setEosCrop(null)
+    // Wait for the main process to fully release the old capture before restart
+    setTimeout(() => {
+      if (flow !== eosLiveViewFlowRef.current) return // user clicked stop in the meantime
+      void captureEosLiveView()
+    }, 1500)
+  }, [captureEosLiveView])
+
+  // Wire restartEosCapture into the ref so runEosCropDetection can call it
+  // without being a dependency (avoids re-creating the interval on every restart).
+  useEffect(() => {
+    eosRestartRef.current = restartEosCapture
+  }, [restartEosCapture])
 
   // ── Window picker (no live view window found / wrong window shown) ──
   const loadEosPickerWindows = useCallback(async () => {
