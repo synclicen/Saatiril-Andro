@@ -167,6 +167,20 @@ const EOS_VARIANCE_THRESHOLD = 8  // JPEG noise in bars = range ≤ 3; image con
 // before the stream is declared dead and the FFmpeg capture is auto-restarted.
 // 5 seconds covers a transient stall; longer would lose the operator's trust.
 const EOS_BLACK_FRAME_RESTART = 5
+// Centering tolerance: if the detected display area's centre is within this
+// fraction of the window's centre on BOTH axes, the image is "centered" and
+// object-cover already shows it correctly (it fills the box and crops the
+// overflow — for pillarboxed content that's the black bars on the sides).
+// In that case NO crop is applied → no flickering from re-detection. Crop is
+// only applied when the image is genuinely off-centre (UI panel on one side).
+const EOS_CENTERED_TOLERANCE = 0.06
+
+/** True when the crop area's centre is within EOS_CENTERED_TOLERANCE of the window centre on both axes. */
+function isCropCentered(area: EosArea): boolean {
+  const cx = (area.sx + area.sw / 2) / area.nw
+  const cy = (area.sy + area.sh / 2) / area.nh
+  return Math.abs(cx - 0.5) <= EOS_CENTERED_TOLERANCE && Math.abs(cy - 0.5) <= EOS_CENTERED_TOLERANCE
+}
 
 /** Draws the current live frame onto the comparison grid. */
 function sampleEosFrame(img: HTMLImageElement): EosFrameSample | null {
@@ -2570,28 +2584,46 @@ export function OperatorPanel({ isAppFullscreen = false, onToggleAppFullscreen, 
         eosAreaMemoryRef.current = []
         setEosCrop(null)
       }
-      // Variance fallback works on a single frame — seed the crop immediately
-      // on the first sample (motion detection needs TWO frames + 1s interval,
-      // but the operator shouldn't stare at black margins for 1.3 seconds).
-      // If the first frame is still warming up, this returns null and the next
-      // sample retries.
-      if (!eosCropRef.current) {
-        const varianceArea = detectEosDisplayAreaByVariance(cur)
-        if (varianceArea) applyEosCrop(varianceArea)
-      }
+      // Don't try variance on the first sample — for centered content (the
+      // common pillarboxed case), object-cover already shows the centre
+      // correctly with eosCrop=null. Detection runs on the SECOND sample
+      // (needs prev for motion) and only applies a crop if the image is
+      // off-centre. This avoids flickering an initial wrong crop.
       return
     }
-    applyEosCrop(detectEosDisplayArea(prev, cur))
-    // ── Variance fallback ────────────────────────────────────────────────
-    // If motion detection returned null (still scene, JPEG-smoothed noise, or
-    // low-noise camera mode) AND no crop is stored yet, try variance-based
-    // detection. Finds high-variance columns/rows (image content) vs low-
-    // variance (black bars / JPEG-noisy margins). Once a motion-based crop is
-    // established, it persists (applyEosCrop(null) keeps the last good area).
-    if (!eosCropRef.current) {
-      const varianceArea = detectEosDisplayAreaByVariance(cur)
-      if (varianceArea) applyEosCrop(varianceArea)
+
+    // ── LOCK: once a crop is established, keep it. Re-detecting every 1s
+    // causes the crop to flicker — each sample produces a slightly different
+    // bounding box on an active live camera feed (motion at the boundary
+    // changes which columns cross the variance threshold), and the CSS
+    // repositions the <img> accordingly → visible jump between "full" and
+    // "not full". The crop only clears on stream size change (handled above)
+    // or stream restart. Black-frame monitoring still runs above. ──
+    if (eosCropRef.current) return
+
+    // ── Detect — but only apply the crop if the image is OFF-CENTRE. ──
+    // For centred content (pillarboxed: black bars left + right, image in
+    // the centre — the Sony/Canon rotated-portrait case), object-cover on
+    // the <img> ALREADY shows the centre correctly: it fills the portrait
+    // box by scaling the landscape frame to match the box height, and the
+    // width overflows → the black bars on the sides are cropped away, the
+    // centred image strip fills the box. Applying a crop there is
+    // counterproductive: it re-detects every second and the tiny boundary
+    // differences flicker. Only crop when the image is genuinely off-centre
+    // (a settings panel on one side shifts the live area).
+    const motionArea = detectEosDisplayArea(prev, cur)
+    if (motionArea && !isCropCentered(motionArea)) {
+      applyEosCrop(motionArea)
+      return
     }
+    const varianceArea = detectEosDisplayAreaByVariance(cur)
+    if (varianceArea && !isCropCentered(varianceArea)) {
+      applyEosCrop(varianceArea)
+      return
+    }
+    // Both returned null OR both are centred → eosCrop stays null →
+    // object-cover handles the display (always correct for centred content,
+    // stable — no flickering).
   }, [applyEosCrop])
 
   useEffect(() => {
