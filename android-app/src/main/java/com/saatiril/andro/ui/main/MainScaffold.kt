@@ -92,10 +92,19 @@ fun MainScaffold(viewModel: AdminViewModel) {
         }
     }
     LaunchedEffect(Unit) {
+        // DSLR Hot Folder needs media-read access to find photos the DSLR
+        // transferred to the gallery. READ_MEDIA_IMAGES on Android 13+ (API
+        // 33+), READ_EXTERNAL_STORAGE on older versions.
+        val mediaPerm = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            android.Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            android.Manifest.permission.READ_EXTERNAL_STORAGE
+        }
         val perms = arrayOf(
             android.Manifest.permission.BLUETOOTH_ADVERTISE,
             android.Manifest.permission.BLUETOOTH_CONNECT,
             android.Manifest.permission.ACCESS_FINE_LOCATION,
+            mediaPerm,
         )
         val needRequest = perms.any {
             androidx.core.content.ContextCompat.checkSelfPermission(context, it) !=

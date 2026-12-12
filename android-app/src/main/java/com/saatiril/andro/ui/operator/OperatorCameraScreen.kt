@@ -86,6 +86,7 @@ fun OperatorCameraScreen(
     val capturedPhotos by opViewModel.capturedPhotos.collectAsState()
     val isSending by opViewModel.isSending.collectAsState()
     val shutterMode by opViewModel.shutterMode.collectAsState()
+    val dslrHotFolderMode by opViewModel.dslrHotFolderMode.collectAsState()
     val timerCountdown by opViewModel.timerCountdown.collectAsState()
     val handState by opViewModel.handState.collectAsState()
     val frameBitmap by opViewModel.frameBitmap.collectAsState()
@@ -530,6 +531,18 @@ fun OperatorCameraScreen(
                         Text(label, modifier = Modifier.padding(vertical = 4.dp, horizontal = 2.dp).fillMaxWidth(),
                             style = TextStyle(color = if (shutterMode == m) GOLD else MUTED, fontSize = 9.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center))
                     }
+                }
+            }
+            // DSLR Hot Folder toggle — import the actual DSLR photo (24 MP)
+            // instead of a live-view frame grab. Polls MediaStore for a photo
+            // that arrives after the shutter (WiFi transfer from the camera).
+            Row(Modifier.fillMaxWidth().padding(top = 3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Card(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).clickable { opViewModel.toggleDslrHotFolder() }
+                    .border(1.dp, if (dslrHotFolderMode) GOLD else BORDER, RoundedCornerShape(4.dp)),
+                    colors = CardDefaults.cardColors(containerColor = if (dslrHotFolderMode) CARD else PANEL), shape = RoundedCornerShape(4.dp)) {
+                    Text(if (dslrHotFolderMode) "📷 DSLR Hot Folder AKTIF" else "📷 DSLR Hot Folder",
+                        modifier = Modifier.padding(vertical = 5.dp, horizontal = 6.dp).fillMaxWidth(),
+                        style = TextStyle(color = if (dslrHotFolderMode) GOLD else MUTED, fontSize = 9.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center))
                 }
             }
             // Shutter button

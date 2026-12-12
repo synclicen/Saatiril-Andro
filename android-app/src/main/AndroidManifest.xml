@@ -4,6 +4,13 @@
 
     <!-- Camera permissions (operator tab) -->
     <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- DSLR Hot Folder: read photos the DSLR transferred to the device's
+         storage (via WiFi — Sony Imaging Edge Mobile, Canon Camera Connect).
+         READ_MEDIA_IMAGES for Android 13+ (API 33+), READ_EXTERNAL_STORAGE
+         for Android 12 and below. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />

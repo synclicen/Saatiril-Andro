@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.saatiril.andro.camera.Camera2Manager
 import com.saatiril.andro.camera.CameraCapture
+import com.saatiril.andro.camera.DslrPhotoImporter
 import com.saatiril.andro.camera.HandTriggerDetector
 import com.saatiril.andro.camera.UVCCameraManager
 import com.saatiril.andro.util.FilenameUtils
@@ -66,6 +67,15 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
 
     val cameraUVCManager = UVCCameraManager(application)
     val camera2Manager = Camera2Manager(application)
+
+    // ─── DSLR Hot Folder ──────────────────────────────────────────
+    // Imports the ACTUAL DSLR photo (not a live-view frame grab) when the
+    // camera transfers photos to the device's storage via WiFi (Sony Imaging
+    // Edge Mobile PC Remote, Canon Camera Connect, USB OTG MTP). Gives true
+    // DSLR-quality output (24 MP) instead of a 1080p video still.
+    val dslrPhotoImporter = DslrPhotoImporter(application)
+    private val _dslrHotFolderMode = MutableStateFlow(false)
+    val dslrHotFolderMode: StateFlow<Boolean> = _dslrHotFolderMode.asStateFlow()
 
     // ─── Connection State ───────────────────────────────────────
 
@@ -538,6 +548,12 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         cancelTimer()
     }
 
+    /** Toggle DSLR Hot Folder mode — import actual DSLR photos instead of live-view frames. */
+    fun toggleDslrHotFolder() {
+        _dslrHotFolderMode.value = !_dslrHotFolderMode.value
+        Log.i(TAG, "DSLR Hot Folder mode: ${if (_dslrHotFolderMode.value) "ON — importing actual DSLR photos" else "OFF — live-view capture"}")
+    }
+
     /**
      * v10: Capture via DualCameraManager (UVCCamera or CameraX).
      * USB: IFrameCallback → NV21 → JPEG → base64
@@ -547,31 +563,70 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
      * Photos are NOT saved locally — only sent to admin via socket.
      */
     private fun doCapture() {
-        Log.i(TAG, "doCapture: phase=${_capturePhase.value}, target=${_currentTarget.value?.nama}")
+        Log.i(TAG, "doCapture: phase=${_capturePhase.value}, target=${_currentTarget.value?.nama}, dslrHotFolder=${_dslrHotFolderMode.value}")
 
         val config = _project.value?.config
 
-        // Capture from the currently active camera source
+        // ── DSLR Hot Folder: import the actual DSLR photo instead of a
+        // live-view frame grab. Polls MediaStore for a photo that arrives
+        // after now (the DSLR transfers it via WiFi). Falls back to live-view
+        // capture if no photo arrives within 5 seconds. ──
+        if (_dslrHotFolderMode.value) {
+            captureFromDslrHotFolder(config)
+            return
+        }
+
+        captureFromLiveView(config)
+    }
+
+    /**
+     * DSLR Hot Folder capture: polls MediaStore for a photo the DSLR saved
+     * AFTER the shutter was pressed (transferred via WiFi). If found within
+     * 5 seconds, processes the actual DSLR photo (24 MP). Otherwise falls
+     * back to live-view frame capture so the operator isn't stuck.
+     */
+    private fun captureFromDslrHotFolder(config: ProjectConfig?) {
+        val beforeShutter = System.currentTimeMillis()
+        Log.i(TAG, "captureFromDslrHotFolder: waiting for DSLR photo (timeout 5s)...")
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val uri = dslrPhotoImporter.waitForNewPhoto(beforeShutter, DslrPhotoImporter.DEFAULT_TIMEOUT_MS)
+            if (uri != null) {
+                val bitmap = dslrPhotoImporter.readPhotoAsBitmap(uri)
+                if (bitmap != null) {
+                    Log.i(TAG, "captureFromDslrHotFolder: DSLR photo imported ${bitmap.width}x${bitmap.height}")
+                    val processedDataUrl = if (config != null) {
+                        processBitmapWithFrame(bitmap, config)
+                    } else {
+                        CameraCapture.bitmapToBase64(bitmap)
+                    }
+                    bitmap.recycle()
+                    withContext(Dispatchers.Main) {
+                        handleCapturedPhoto(processedDataUrl)
+                    }
+                    return@launch
+                }
+            }
+            // Timeout or read failed — fall back to live-view capture
+            Log.w(TAG, "captureFromDslrHotFolder: no DSLR photo in 5s — falling back to live-view capture")
+            withContext(Dispatchers.Main) {
+                captureFromLiveView(config)
+            }
+        }
+    }
+
+    /** Live-view frame capture (the original doCapture logic, extracted). */
+    private fun captureFromLiveView(config: ProjectConfig?) {
         val captureCallback: (String?) -> Unit = { base64DataUrl ->
             if (base64DataUrl == null) {
                 Log.e(TAG, "Capture returned null from camera engine")
             } else {
                 Log.i(TAG, "doCapture: Raw photo captured (${base64DataUrl.length} chars)")
-
-                // ═══════════════════════════════════════════════════════
-                // POST-PROCESS: Apply frame overlay + filter + crop
-                // This processes the raw camera capture and applies:
-                // 1. Center-crop to project aspect ratio
-                // 2. Filter preset (studio, cinematic, etc.)
-                // 3. Frame overlay (if selected by admin)
-                // ═══════════════════════════════════════════════════════
                 val processedDataUrl = if (config != null) {
                     processPhotoWithFrame(base64DataUrl, config)
                 } else {
-                    Log.w(TAG, "doCapture: No config — sending raw photo without frame")
                     base64DataUrl
                 }
-
                 handleCapturedPhoto(processedDataUrl)
             }
         }
@@ -603,31 +658,41 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
                 return rawDataUrl
             }
 
-            Log.i(TAG, "processPhotoWithFrame: source=${sourceBitmap.width}x${sourceBitmap.height}, frame=${_frameBitmap.value != null}, preset=${config.preset}")
-
-            // Process: crop + filter + frame overlay
-            val processedBitmap = CameraCapture.processFrame(
-                sourceBitmap = sourceBitmap,
-                config = config,
-                frameBitmap = _frameBitmap.value
-            )
-
-            // Convert back to base64 data URL
-            val resultDataUrl = CameraCapture.bitmapToBase64(processedBitmap)
-
-            Log.i(TAG, "processPhotoWithFrame: output=${processedBitmap.width}x${processedBitmap.height} (${resultDataUrl.length} chars)")
-
-            // Recycle bitmaps
-            if (sourceBitmap != processedBitmap) {
-                sourceBitmap.recycle()
-            }
-            processedBitmap.recycle()
-
+            val resultDataUrl = processBitmapWithFrame(sourceBitmap, config)
+            sourceBitmap.recycle()
             return resultDataUrl
 
         } catch (e: Exception) {
             Log.e(TAG, "processPhotoWithFrame: Failed — sending raw photo: ${e.message}")
             return rawDataUrl
+        }
+    }
+
+    /**
+     * Process a Bitmap directly (from DSLR import) — avoids the base64
+     * encode/decode round-trip of [processPhotoWithFrame] to preserve
+     * maximum DSLR quality (24 MP). Same crop + filter + frame pipeline.
+     */
+    private fun processBitmapWithFrame(sourceBitmap: Bitmap, config: ProjectConfig): String {
+        try {
+            Log.i(TAG, "processBitmapWithFrame: source=${sourceBitmap.width}x${sourceBitmap.height}, frame=${_frameBitmap.value != null}, preset=${config.preset}")
+            val processedBitmap = CameraCapture.processFrame(
+                sourceBitmap = sourceBitmap,
+                config = config,
+                frameBitmap = _frameBitmap.value
+            )
+            val resultDataUrl = CameraCapture.bitmapToBase64(processedBitmap)
+            Log.i(TAG, "processBitmapWithFrame: output=${processedBitmap.width}x${processedBitmap.height} (${resultDataUrl.length} chars)")
+            if (sourceBitmap != processedBitmap) sourceBitmap.recycle()
+            processedBitmap.recycle()
+            return resultDataUrl
+        } catch (e: Exception) {
+            Log.e(TAG, "processBitmapWithFrame: Failed — encoding raw bitmap: ${e.message}")
+            return try {
+                CameraCapture.bitmapToBase64(sourceBitmap)
+            } catch (e2: Exception) {
+                ""
+            }
         }
     }
 
