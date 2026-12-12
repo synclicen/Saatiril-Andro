@@ -11,6 +11,8 @@ import com.saatiril.andro.camera.Camera2Manager
 import com.saatiril.andro.camera.CameraCapture
 import com.saatiril.andro.camera.DslrPhotoImporter
 import com.saatiril.andro.camera.HandTriggerDetector
+import com.saatiril.andro.camera.SonyCameraRemote
+import com.saatiril.andro.camera.SonyConnectionState
 import com.saatiril.andro.camera.UVCCameraManager
 import com.saatiril.andro.util.FilenameUtils
 import kotlinx.coroutines.CoroutineScope
@@ -76,6 +78,18 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
     val dslrPhotoImporter = DslrPhotoImporter(application)
     private val _dslrHotFolderMode = MutableStateFlow(false)
     val dslrHotFolderMode: StateFlow<Boolean> = _dslrHotFolderMode.asStateFlow()
+
+    // ─── Sony WiFi Remote ───────────────────────────────────────
+    // Direct Sony Camera Remote API client — Saatiril becomes a full DSLR
+    // controller (live view + shutter + photo download) via WiFi. No
+    // manufacturer app needed. The camera must be in PC Remote / Smart
+    // Remote mode and the Android device connected to the camera's WiFi.
+    val sonyCameraRemote = SonyCameraRemote()
+    private val _sonyWifiMode = MutableStateFlow(false)
+    val sonyWifiMode: StateFlow<Boolean> = _sonyWifiMode.asStateFlow()
+    /** Live view frames from the Sony camera (observe in UI when Sony WiFi is on). */
+    val sonyLiveviewFrame: StateFlow<Bitmap?> = sonyCameraRemote.liveviewFrame
+    val sonyConnectionState: StateFlow<SonyConnectionState> = sonyCameraRemote.connectionState
 
     // ─── Connection State ───────────────────────────────────────
 
@@ -554,6 +568,18 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         Log.i(TAG, "DSLR Hot Folder mode: ${if (_dslrHotFolderMode.value) "ON — importing actual DSLR photos" else "OFF — live-view capture"}")
     }
 
+    /** Toggle Sony WiFi Remote mode — direct DSLR control via Sony Camera Remote API. */
+    fun toggleSonyWifi() {
+        val turningOn = !_sonyWifiMode.value
+        _sonyWifiMode.value = turningOn
+        Log.i(TAG, "Sony WiFi mode: ${if (turningOn) "ON — connecting to camera" else "OFF"}")
+        if (turningOn) {
+            viewModelScope.launch { sonyCameraRemote.connect() }
+        } else {
+            viewModelScope.launch { sonyCameraRemote.disconnect() }
+        }
+    }
+
     /**
      * v10: Capture via DualCameraManager (UVCCamera or CameraX).
      * USB: IFrameCallback → NV21 → JPEG → base64
@@ -573,6 +599,14 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         // capture if no photo arrives within 5 seconds. ──
         if (_dslrHotFolderMode.value) {
             captureFromDslrHotFolder(config)
+            return
+        }
+
+        // ── Sony WiFi Remote: trigger the camera shutter via the Sony API,
+        // download the full-res JPEG (24 MP), and process it. No live-view
+        // frame grab — this is the actual photo the camera wrote. ──
+        if (_sonyWifiMode.value && sonyCameraRemote.connectionState.value == SonyConnectionState.LIVEVIEW_ACTIVE) {
+            captureFromSony(config)
             return
         }
 
@@ -611,6 +645,43 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
             Log.w(TAG, "captureFromDslrHotFolder: no DSLR photo in 5s — falling back to live-view capture")
             withContext(Dispatchers.Main) {
                 captureFromLiveView(config)
+            }
+        }
+    }
+
+    /**
+     * Sony WiFi capture: trigger the DSLR shutter via the Sony Camera Remote
+     * API, download the full-resolution JPEG (24 MP), and process it through
+     * the same crop + filter + frame pipeline. This is the ACTUAL photo the
+     * camera wrote — not a live-view frame grab.
+     */
+    private fun captureFromSony(config: ProjectConfig?) {
+        Log.i(TAG, "captureFromSony: triggering Sony shutter...")
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val bitmap = sonyCameraRemote.capturePhoto()
+                if (bitmap != null) {
+                    Log.i(TAG, "captureFromSony: photo downloaded ${bitmap.width}x${bitmap.height}")
+                    val processedDataUrl = if (config != null) {
+                        processBitmapWithFrame(bitmap, config)
+                    } else {
+                        CameraCapture.bitmapToBase64(bitmap)
+                    }
+                    bitmap.recycle()
+                    withContext(Dispatchers.Main) {
+                        handleCapturedPhoto(processedDataUrl)
+                    }
+                } else {
+                    Log.e(TAG, "captureFromSony: no photo returned — falling back to live view")
+                    withContext(Dispatchers.Main) {
+                        captureFromLiveView(config)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "captureFromSony: failed — ${e.message}", e)
+                withContext(Dispatchers.Main) {
+                    captureFromLiveView(config)
+                }
             }
         }
     }
@@ -1561,5 +1632,8 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         socketManager.destroy()
         cameraUVCManager.destroy()
         camera2Manager.destroy()
+        // Disconnect the Sony camera if it was active — viewModelScope is
+        // already cancelled by onCleared, so use a standalone scope.
+        CoroutineScope(Dispatchers.IO).launch { sonyCameraRemote.disconnect() }
     }
 }

@@ -87,6 +87,9 @@ fun OperatorCameraScreen(
     val isSending by opViewModel.isSending.collectAsState()
     val shutterMode by opViewModel.shutterMode.collectAsState()
     val dslrHotFolderMode by opViewModel.dslrHotFolderMode.collectAsState()
+    val sonyWifiMode by opViewModel.sonyWifiMode.collectAsState()
+    val sonyLiveviewFrame by opViewModel.sonyLiveviewFrame.collectAsState()
+    val sonyConnectionState by opViewModel.sonyConnectionState.collectAsState()
     val timerCountdown by opViewModel.timerCountdown.collectAsState()
     val handState by opViewModel.handState.collectAsState()
     val frameBitmap by opViewModel.frameBitmap.collectAsState()
@@ -375,6 +378,32 @@ fun OperatorCameraScreen(
                 ).clip(RoundedCornerShape(4.dp)).background(Color.Black)
             ) {
                 AndroidView(factory = { textureView }, modifier = Modifier.fillMaxSize())
+                // Sony WiFi live view — when Sony WiFi mode is on and frames are
+                // arriving, show the Sony camera's live view instead of the
+                // TextureView (which has no signal in Sony mode).
+                if (sonyWifiMode && sonyLiveviewFrame != null) {
+                    Image(
+                        bitmap = sonyLiveviewFrame!!.asImageBitmap(),
+                        contentDescription = "Sony Live View",
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Fit
+                    )
+                }
+                // Sony WiFi connecting status
+                if (sonyWifiMode && sonyConnectionState != com.saatiril.andro.camera.SonyConnectionState.LIVEVIEW_ACTIVE) {
+                    Column(modifier = Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = GOLD, strokeWidth = 2.dp)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            when (sonyConnectionState) {
+                                com.saatiril.andro.camera.SonyConnectionState.CONNECTING -> "Menghubungkan ke kamera Sony..."
+                                com.saatiril.andro.camera.SonyConnectionState.ERROR -> "Gagal — cek WiFi kamera"
+                                else -> "Sony WiFi"
+                            },
+                            style = TextStyle(color = GOLD, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                        )
+                    }
+                }
 
                 // Gridline overlay
                 if (gridlineSettings.enabled) {
@@ -543,6 +572,24 @@ fun OperatorCameraScreen(
                     Text(if (dslrHotFolderMode) "📷 DSLR Hot Folder AKTIF" else "📷 DSLR Hot Folder",
                         modifier = Modifier.padding(vertical = 5.dp, horizontal = 6.dp).fillMaxWidth(),
                         style = TextStyle(color = if (dslrHotFolderMode) GOLD else MUTED, fontSize = 9.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center))
+                }
+            }
+            // Sony WiFi Remote toggle — direct DSLR control via Sony Camera
+            // Remote API (WiFi). Saatiril becomes the camera controller: live
+            // view + shutter + photo download. No manufacturer app needed.
+            Row(Modifier.fillMaxWidth().padding(top = 3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Card(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).clickable { opViewModel.toggleSonyWifi() }
+                    .border(1.dp, if (sonyWifiMode) GOLD else BORDER, RoundedCornerShape(4.dp)),
+                    colors = CardDefaults.cardColors(containerColor = if (sonyWifiMode) CARD else PANEL), shape = RoundedCornerShape(4.dp)) {
+                    val sonyLabel = when {
+                        !sonyWifiMode -> "📡 Sony WiFi Remote"
+                        sonyConnectionState == com.saatiril.andro.camera.SonyConnectionState.LIVEVIEW_ACTIVE -> "📡 Sony WiFi AKTIF"
+                        sonyConnectionState == com.saatiril.andro.camera.SonyConnectionState.CONNECTING -> "📡 Sony WiFi: menghubungkan..."
+                        else -> "📡 Sony WiFi: error"
+                    }
+                    Text(sonyLabel,
+                        modifier = Modifier.padding(vertical = 5.dp, horizontal = 6.dp).fillMaxWidth(),
+                        style = TextStyle(color = if (sonyWifiMode) GOLD else MUTED, fontSize = 9.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center))
                 }
             }
             // Shutter button
