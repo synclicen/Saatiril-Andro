@@ -1182,9 +1182,10 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                 // are arriving, show the Sony camera's live view on top of the
                 // TextureView (which has no signal in Sony mode — the built-in
                 // camera is not the live view source anymore).
-                if (sonyWifiMode && sonyLiveviewFrame != null && !sonyLiveviewFrame.isRecycled) {
+                val sonyFrame = sonyLiveviewFrame  // local val — safe smart-cast (delegated state props can't smart-cast directly)
+                if (sonyWifiMode && sonyFrame != null && !sonyFrame.isRecycled) {
                     Image(
-                        bitmap = sonyLiveviewFrame.asImageBitmap(),
+                        bitmap = sonyFrame.asImageBitmap(),
                         contentDescription = "Sony Live View",
                         modifier = Modifier.fillMaxSize().graphicsLayer(scaleX = if (mirror) -1f else 1f),
                         contentScale = ContentScale.Fit
