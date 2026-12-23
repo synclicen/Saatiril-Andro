@@ -11,6 +11,9 @@ import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.saatiril.andro.camera.Camera2Manager
+import com.saatiril.andro.camera.DslrPhotoImporter
+import com.saatiril.andro.camera.SonyCameraRemote
+import com.saatiril.andro.camera.SonyConnectionState
 import com.saatiril.andro.camera.UVCCameraManager
 import com.saatiril.andro.server.ClientInfo
 import com.saatiril.andro.server.SaatirilServer
@@ -98,6 +101,43 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     // verbatim so USB HDMI capture cards, front, and back cameras all work.
     val cameraUVCManager = UVCCameraManager(application)
     val camera2Manager = Camera2Manager(application)
+
+    // ─── Sony WiFi Remote + DSLR Hot Folder ────────────────────────────
+    // Sony WiFi: direct DSLR control via the Sony Camera Remote API over WiFi
+    // (live view + shutter + photo download). No manufacturer app needed —
+    // Saatiril becomes the camera controller. The camera must be in PC Remote
+    // / Smart Remote mode and the device connected to the camera's WiFi.
+    val sonyCameraRemote = SonyCameraRemote()
+    private val _sonyWifiMode = MutableStateFlow(false)
+    val sonyWifiMode: StateFlow<Boolean> = _sonyWifiMode.asStateFlow()
+    /** Live view frames from the Sony camera — observe in the operator UI. */
+    val sonyLiveviewFrame: StateFlow<android.graphics.Bitmap?> = sonyCameraRemote.liveviewFrame
+    val sonyConnectionState: StateFlow<SonyConnectionState> = sonyCameraRemote.connectionState
+
+    // DSLR Hot Folder: import the ACTUAL DSLR photo from MediaStore (the camera
+    // transferred it via its manufacturer app / WiFi / USB OTG) instead of a
+    // live-view frame grab. True DSLR quality (24 MP).
+    val dslrPhotoImporter = DslrPhotoImporter(application)
+    private val _dslrHotFolderMode = MutableStateFlow(false)
+    val dslrHotFolderMode: StateFlow<Boolean> = _dslrHotFolderMode.asStateFlow()
+
+    /** Toggle Sony WiFi Remote — connect to the camera (startRecMode + live view). */
+    fun toggleSonyWifi() {
+        val turningOn = !_sonyWifiMode.value
+        _sonyWifiMode.value = turningOn
+        Log.i(TAG, "Sony WiFi mode: ${if (turningOn) "ON — connecting to camera" else "OFF"}")
+        if (turningOn) {
+            viewModelScope.launch { sonyCameraRemote.connect() }
+        } else {
+            viewModelScope.launch { sonyCameraRemote.disconnect() }
+        }
+    }
+
+    /** Toggle DSLR Hot Folder (MediaStore import) mode. */
+    fun toggleDslrHotFolder() {
+        _dslrHotFolderMode.value = !_dslrHotFolderMode.value
+        Log.i(TAG, "DSLR Hot Folder mode: ${if (_dslrHotFolderMode.value) "ON" else "OFF"}")
+    }
 
     /** Combined list of (cameraId, displayName) from both managers. */
     private val _availableCameras = MutableStateFlow<List<Pair<String, String>>>(emptyList())
@@ -1881,6 +1921,9 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         // Don't stop the server here — it should outlive the ViewModel (foreground service).
+        // Disconnect the Sony camera if it was active — standalone scope because
+        // viewModelScope is already being torn down.
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch { sonyCameraRemote.disconnect() }
         super.onCleared()
     }
 }

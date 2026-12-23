@@ -46,6 +46,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.draw.scale
 import androidx.core.content.ContextCompat
 import com.saatiril.andro.camera.CameraCapture
+import com.saatiril.andro.camera.DslrPhotoImporter
+import com.saatiril.andro.camera.SonyConnectionState
 import com.saatiril.andro.data.AdminViewModel
 import com.saatiril.andro.data.CameraModes
 import com.saatiril.andro.data.CapturePhase
@@ -118,6 +120,11 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
     val currentCameraId by viewModel.currentCameraId.collectAsState()
     val uvcConnected by viewModel.cameraUVCManager.isConnected.collectAsState()
     val c2Connected by viewModel.camera2Manager.isConnected.collectAsState()
+    // Sony WiFi Remote + DSLR Hot Folder states
+    val sonyWifiMode by viewModel.sonyWifiMode.collectAsState()
+    val sonyLiveviewFrame by viewModel.sonyLiveviewFrame.collectAsState()
+    val sonyConnectionState by viewModel.sonyConnectionState.collectAsState()
+    val dslrHotFolderMode by viewModel.dslrHotFolderMode.collectAsState()
     val frameBitmap by viewModel.frameBitmap.collectAsState()
     // Observe the UVC's negotiated preview size as state so the FILL Matrix
     // is re-applied automatically when the camera connects and the real
@@ -335,6 +342,75 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                 isCapturing = true
                 captureStatus = "saving"  // Show progress bar overlay
                 scope.launch(Dispatchers.Default) {
+                    // ── Sony WiFi Remote: capture the ACTUAL photo from the Sony
+                    // camera (actTakePicture → download full-res 24 MP JPEG).
+                    // This bypasses the TextureView entirely — no frame grab. ──
+                    if (sonyWifiMode && sonyConnectionState == SonyConnectionState.LIVEVIEW_ACTIVE) {
+                        try {
+                            val sonyBitmap = viewModel.sonyCameraRemote.capturePhoto()
+                            if (sonyBitmap != null && activeStudent != null) {
+                                val projS = project
+                                val processedS = if (projS != null)
+                                    try { CameraCapture.processFrame(sonyBitmap, projS.config, frameBitmap) } catch (e: Exception) { sonyBitmap }
+                                else sonyBitmap
+                                val base64S = CameraCapture.bitmapToBase64(processedS)
+                                if (sonyBitmap != processedS) try { sonyBitmap.recycle() } catch (_: Exception) {}
+                                try { processedS.recycle() } catch (_: Exception) {}
+                                withContext(Dispatchers.Main) {
+                                    showFlash = true
+                                    scope.launch { delay(200); showFlash = false }
+                                    viewModel.handleLocalCapture(activeStudent!!, base64S, activeChannel)
+                                }
+                            } else {
+                                withContext(Dispatchers.Main) { captureError = "Sony: tidak ada foto yang kembali — cek koneksi kamera." }
+                            }
+                        } catch (e: Exception) {
+                            withContext(Dispatchers.Main) { captureError = "Sony gagal: ${e.message}" }
+                        } finally {
+                            withContext(Dispatchers.Main) { isCapturing = false }
+                        }
+                        return@launch
+                    }
+                    // ── DSLR Hot Folder: import the ACTUAL DSLR photo from MediaStore
+                    // (transferred via WiFi / manufacturer app). Waits up to 5s,
+                    // falls back to TextureView capture if nothing arrives. ──
+                    if (dslrHotFolderMode) {
+                        var hfSent = false
+                        try {
+                            val beforeShutter = System.currentTimeMillis()
+                            val uri = withContext(Dispatchers.IO) {
+                                viewModel.dslrPhotoImporter.waitForNewPhoto(beforeShutter, DslrPhotoImporter.DEFAULT_TIMEOUT_MS)
+                            }
+                            val hfBitmap = if (uri != null) withContext(Dispatchers.IO) {
+                                viewModel.dslrPhotoImporter.readPhotoAsBitmap(uri)
+                            } else null
+                            if (hfBitmap != null && activeStudent != null) {
+                                val projH = project
+                                val processedH = if (projH != null)
+                                    try { CameraCapture.processFrame(hfBitmap, projH.config, frameBitmap) } catch (e: Exception) { hfBitmap }
+                                else hfBitmap
+                                val base64H = CameraCapture.bitmapToBase64(processedH)
+                                if (hfBitmap != processedH) try { hfBitmap.recycle() } catch (_: Exception) {}
+                                try { processedH.recycle() } catch (_: Exception) {}
+                                withContext(Dispatchers.Main) {
+                                    showFlash = true
+                                    scope.launch { delay(200); showFlash = false }
+                                    viewModel.handleLocalCapture(activeStudent!!, base64H, activeChannel)
+                                }
+                                hfSent = true
+                            } else {
+                                // No photo arrived — fall through to TextureView capture
+                                Log.w("OperatorScreen", "DSLR Hot Folder: no photo in 5s — TextureView fallback")
+                            }
+                        } catch (e: Exception) {
+                            withContext(Dispatchers.Main) { captureError = "Hot Folder gagal: ${e.message}" }
+                            hfSent = true // error surfaced — don't double-capture
+                        }
+                        if (hfSent) {
+                            withContext(Dispatchers.Main) { isCapturing = false }
+                            return@launch
+                        }
+                    }
                     // Track whether we own the bitmap (need to recycle it).
                     // preCapturedFrame is owned by us (stolen from the polling
                     // loop's lastGoodFrame). textureView.bitmap is also a fresh
@@ -1102,6 +1178,38 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                     }
                 )
 
+                // ── Sony WiFi live view ── when Sony WiFi mode is on and frames
+                // are arriving, show the Sony camera's live view on top of the
+                // TextureView (which has no signal in Sony mode — the built-in
+                // camera is not the live view source anymore).
+                if (sonyWifiMode && sonyLiveviewFrame != null && !sonyLiveviewFrame.isRecycled) {
+                    Image(
+                        bitmap = sonyLiveviewFrame.asImageBitmap(),
+                        contentDescription = "Sony Live View",
+                        modifier = Modifier.fillMaxSize().graphicsLayer(scaleX = if (mirror) -1f else 1f),
+                        contentScale = ContentScale.Fit
+                    )
+                }
+                // Sony WiFi connecting / error status
+                if (sonyWifiMode && sonyConnectionState != SonyConnectionState.LIVEVIEW_ACTIVE) {
+                    Column(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = GOLD, strokeWidth = 2.dp)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            when (sonyConnectionState) {
+                                SonyConnectionState.CONNECTING -> "Menghubungkan ke kamera Sony..."
+                                SonyConnectionState.ERROR -> "Gagal — cek WiFi kamera (PC Remote)"
+                                else -> "Sony WiFi"
+                            },
+                            style = TextStyle(color = GOLD, fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+
                 // Gridline overlay (inside ratio box so it matches the preview)
                 if (gridlineEnabled) {
                     GridlineCanvas(
@@ -1667,6 +1775,44 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                     Text("DSLR Shutter", style = TextStyle(color = if (dslrShutterTrigger) GOLD else MUTED, fontSize = 9.sp, fontWeight = FontWeight.Bold))
                     if (dslrShutterTrigger) { Spacer(Modifier.weight(1f)); Text("Aktif ✓", style = TextStyle(color = GOLD, fontSize = 8.sp)) }
                     else { Spacer(Modifier.weight(1f)); Text("Visual trigger", style = TextStyle(color = MUTED.copy(alpha = 0.5f), fontSize = 7.sp)) }
+                }
+            }
+            // ── Sony WiFi Remote toggle — direct DSLR control via Sony Camera
+            // Remote API (WiFi): live view + shutter + full-res photo download.
+            // No manufacturer app needed. Camera must be in PC Remote mode and
+            // the device connected to the camera's WiFi. ──
+            Card(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).clickable {
+                    viewModel.toggleSonyWifi()
+                }
+                .border(1.dp, if (sonyWifiMode) GOLD else BORDER, RoundedCornerShape(4.dp)),
+                colors = CardDefaults.cardColors(containerColor = if (sonyWifiMode) CARD else PANEL), shape = RoundedCornerShape(4.dp)) {
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp, horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("📡", style = TextStyle(color = if (sonyWifiMode) GOLD else MUTED, fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                    Text("Sony WiFi", style = TextStyle(color = if (sonyWifiMode) GOLD else MUTED, fontSize = 9.sp, fontWeight = FontWeight.Bold))
+                    if (sonyWifiMode) {
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            when (sonyConnectionState) {
+                                SonyConnectionState.LIVEVIEW_ACTIVE -> "Aktif ✓"
+                                SonyConnectionState.CONNECTING -> "Sambung..."
+                                else -> "Error!"
+                            }, style = TextStyle(color = if (sonyConnectionState == SonyConnectionState.LIVEVIEW_ACTIVE) GOLD else androidx.compose.ui.graphics.Color(0xFFEF4444), fontSize = 8.sp)
+                        )
+                    } else { Spacer(Modifier.weight(1f)); Text("Kamera DSLR langsung", style = TextStyle(color = MUTED.copy(alpha = 0.5f), fontSize = 7.sp)) }
+                }
+            }
+            // ── DSLR Hot Folder toggle — import the ACTUAL DSLR photo from the
+            // device gallery (transferred via the manufacturer app / WiFi). ──
+            Card(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).clickable {
+                    viewModel.toggleDslrHotFolder()
+                }
+                .border(1.dp, if (dslrHotFolderMode) GOLD else BORDER, RoundedCornerShape(4.dp)),
+                colors = CardDefaults.cardColors(containerColor = if (dslrHotFolderMode) CARD else PANEL), shape = RoundedCornerShape(4.dp)) {
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp, horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("📷", style = TextStyle(color = if (dslrHotFolderMode) GOLD else MUTED, fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                    Text("DSLR Hot Folder", style = TextStyle(color = if (dslrHotFolderMode) GOLD else MUTED, fontSize = 9.sp, fontWeight = FontWeight.Bold))
+                    if (dslrHotFolderMode) { Spacer(Modifier.weight(1f)); Text("Aktif ✓", style = TextStyle(color = GOLD, fontSize = 8.sp)) }
+                    else { Spacer(Modifier.weight(1f)); Text("Import foto kamera", style = TextStyle(color = MUTED.copy(alpha = 0.5f), fontSize = 7.sp)) }
                 }
             }
             // Row 2: Shutter button + Queue toggle + Settings toggle
