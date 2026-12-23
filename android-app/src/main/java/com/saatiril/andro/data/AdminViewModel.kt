@@ -107,7 +107,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     // (live view + shutter + photo download). No manufacturer app needed —
     // Saatiril becomes the camera controller. The camera must be in PC Remote
     // / Smart Remote mode and the device connected to the camera's WiFi.
-    val sonyCameraRemote = SonyCameraRemote()
+    val sonyCameraRemote = SonyCameraRemote(application)
     private val _sonyWifiMode = MutableStateFlow(false)
     val sonyWifiMode: StateFlow<Boolean> = _sonyWifiMode.asStateFlow()
     /** Live view frames from the Sony camera — observe in the operator UI. */
@@ -117,6 +117,11 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
      *  (192.168.x.x = router → wrong network for the camera; 10.0.0.x = the
      *  camera's own WiFi). Updated live by the auto-connect loop. */
     val sonyPhoneIp: StateFlow<String?> = sonyCameraRemote.phoneIp
+    /** Live camera-discovery probes ("192.168.122.1:10010 ✓ …") — shown in the UI. */
+    val sonyDiagnostics: StateFlow<String> = sonyCameraRemote.diagnostics
+    /** Last message from the new-generation WebSocket — the ground truth of
+     *  what the camera actually says (A7 IV era protocol). */
+    val sonySoupLog: StateFlow<String?> = sonyCameraRemote.soupLog
 
     // DSLR Hot Folder: import the ACTUAL DSLR photo from MediaStore (the camera
     // transferred it via its manufacturer app / WiFi / USB OTG) instead of a

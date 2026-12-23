@@ -161,6 +161,10 @@ dependencies {
 
     // Socket.io — Saatiril protocol communication
     implementation("io.socket:socket.io-client:2.1.0")
+    // OkHttp — WebSocket client for the new-generation Sony camera protocol
+    // (A7 IV+ "Creators' App" protocol, ws://camera:10010) + transitively
+    // already present via socket.io-client; pinned explicitly.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // ═══════════════════════════════════════════════════════════════
     // UVCCamera — Direct USB Video Class access for HDMI capture cards

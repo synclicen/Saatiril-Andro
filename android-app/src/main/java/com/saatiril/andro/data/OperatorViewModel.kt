@@ -84,15 +84,19 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
     // controller (live view + shutter + photo download) via WiFi. No
     // manufacturer app needed. The camera must be in PC Remote / Smart
     // Remote mode and the Android device connected to the camera's WiFi.
-    val sonyCameraRemote = SonyCameraRemote()
+    val sonyCameraRemote = SonyCameraRemote(application)
     private val _sonyWifiMode = MutableStateFlow(false)
     val sonyWifiMode: StateFlow<Boolean> = _sonyWifiMode.asStateFlow()
     /** Live view frames from the Sony camera (observe in UI when Sony WiFi is on). */
     val sonyLiveviewFrame: StateFlow<Bitmap?> = sonyCameraRemote.liveviewFrame
     val sonyConnectionState: StateFlow<SonyConnectionState> = sonyCameraRemote.connectionState
     /** The phone's current WiFi IP — 192.168.x.x = router (wrong network for
-     *  the camera); 10.0.0.x = the camera's own WiFi. Live from auto-connect. */
+     *  the camera); 10.0.0.x / 192.168.122.x = the camera's own WiFi. */
     val sonyPhoneIp: StateFlow<String?> = sonyCameraRemote.phoneIp
+    /** Live camera-discovery probes — shown in the operator UI. */
+    val sonyDiagnostics: StateFlow<String> = sonyCameraRemote.diagnostics
+    /** Last message from the new-generation WebSocket (A7 IV era protocol). */
+    val sonySoupLog: StateFlow<String?> = sonyCameraRemote.soupLog
 
     // ─── Connection State ───────────────────────────────────────
 

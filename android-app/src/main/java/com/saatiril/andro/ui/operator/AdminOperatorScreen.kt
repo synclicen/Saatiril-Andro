@@ -130,6 +130,8 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
     // operator understands why the camera is unreachable (192.168.x.x = router,
     // 10.0.0.x = the Sony camera's own WiFi).
     val sonyPhoneIp by viewModel.sonyPhoneIp.collectAsState()
+    val sonyDiagnostics by viewModel.sonyDiagnostics.collectAsState()
+    val sonySoupLog by viewModel.sonySoupLog.collectAsState()
     val dslrHotFolderMode by viewModel.dslrHotFolderMode.collectAsState()
     val frameBitmap by viewModel.frameBitmap.collectAsState()
     // Observe the UVC's negotiated preview size as state so the FILL Matrix
@@ -1228,7 +1230,7 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                         Text(
                             when {
                                 phoneIpLocal == null -> "WiFi HP: belum terhubung"
-                                phoneIpLocal.startsWith("10.0.") -> "WiFi HP: $phoneIpLocal (jaringan kamera ✓)"
+                                phoneIpLocal.startsWith("10.0.") || phoneIpLocal.startsWith("192.168.122.") -> "WiFi HP: $phoneIpLocal (jaringan kamera ✓)"
                                 else -> "WiFi HP: $phoneIpLocal (router — bukan WiFi kamera)"
                             },
                             style = TextStyle(color = AMBER, fontSize = 8.sp),
@@ -1238,6 +1240,18 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                         Text("1. Kamera: nyalakan Ctrl w/ Smartphone / Smart Remote", style = TextStyle(color = MUTED, fontSize = 7.sp))
                         Text("2. HP: WiFi → pilih DIRECT-xxxx (password di layar kamera)", style = TextStyle(color = MUTED, fontSize = 7.sp))
                         Text("3. Balik ke Saatiril — otomatis tersambung, live view muncul", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        Text("4. Jika WiFi balik sendiri ke router (MIUI): matikan Smart network switch", style = TextStyle(color = MUTED.copy(alpha = 0.7f), fontSize = 7.sp))
+                        // Live probe results — the ground truth of what the camera
+                        // exposes on THIS network (hosts + ports + SSDP).
+                        if (sonyDiagnostics.isNotEmpty() && sonyDiagnostics != "-") {
+                            Text("Diagnosa: $sonyDiagnostics", style = TextStyle(color = CYAN, fontSize = 7.sp), textAlign = TextAlign.Center)
+                        }
+                        // Last message from the camera's new-generation WebSocket
+                        // (A7 IV era protocol) — what it actually answered.
+                        val soupLogLocal = sonySoupLog
+                        if (soupLogLocal != null) {
+                            Text("Kamera: ${soupLogLocal.take(150)}", style = TextStyle(color = GREEN, fontSize = 7.sp), textAlign = TextAlign.Center)
+                        }
                         Spacer(Modifier.height(5.dp))
                         Button(
                             onClick = { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
