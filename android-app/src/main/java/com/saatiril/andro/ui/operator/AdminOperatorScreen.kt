@@ -1,7 +1,9 @@
 package com.saatiril.andro.ui.operator
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
 import android.util.Base64
@@ -124,6 +126,10 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
     val sonyWifiMode by viewModel.sonyWifiMode.collectAsState()
     val sonyLiveviewFrame by viewModel.sonyLiveviewFrame.collectAsState()
     val sonyConnectionState by viewModel.sonyConnectionState.collectAsState()
+    // Live WiFi IP of this phone — shows WHICH network the phone is on so the
+    // operator understands why the camera is unreachable (192.168.x.x = router,
+    // 10.0.0.x = the Sony camera's own WiFi).
+    val sonyPhoneIp by viewModel.sonyPhoneIp.collectAsState()
     val dslrHotFolderMode by viewModel.dslrHotFolderMode.collectAsState()
     val frameBitmap by viewModel.frameBitmap.collectAsState()
     // Observe the UVC's negotiated preview size as state so the FILL Matrix
@@ -1191,23 +1197,56 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                         contentScale = ContentScale.Fit
                     )
                 }
-                // Sony WiFi connecting / error status
+                // Sony WiFi connecting / guidance panel — when the camera isn't
+                // connected yet, show step-by-step instructions + the phone's
+                // live WiFi IP so the operator can SEE why it fails:
+                // 192.168.x.x = router (wrong network), 10.0.0.x = the camera's
+                // own WiFi. Auto-retry runs every 4 s in SonyCameraRemote.
                 if (sonyWifiMode && sonyConnectionState != SonyConnectionState.LIVEVIEW_ACTIVE) {
+                    val phoneIpLocal = sonyPhoneIp // local val — safe smart-cast (delegated state props can't smart-cast)
                     Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally
+                        modifier = Modifier.align(Alignment.Center)
+                            .fillMaxWidth(0.92f)
+                            .background(BG.copy(alpha = 0.88f), RoundedCornerShape(8.dp))
+                            .border(1.dp, GOLD.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = GOLD, strokeWidth = 2.dp)
-                        Spacer(Modifier.height(4.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = GOLD, strokeWidth = 2.dp)
+                            Text(
+                                when (sonyConnectionState) {
+                                    SonyConnectionState.CONNECTING -> "Menghubungkan ke kamera Sony..."
+                                    else -> "Sony WiFi — mencari kamera (auto tiap 4 dtk)"
+                                },
+                                style = TextStyle(color = GOLD, fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        // Which network is the phone on RIGHT NOW?
                         Text(
-                            when (sonyConnectionState) {
-                                SonyConnectionState.CONNECTING -> "Menghubungkan ke kamera Sony..."
-                                SonyConnectionState.ERROR -> "Gagal — cek WiFi kamera (PC Remote)"
-                                else -> "Sony WiFi"
+                            when {
+                                phoneIpLocal == null -> "WiFi HP: belum terhubung"
+                                phoneIpLocal.startsWith("10.0.") -> "WiFi HP: $phoneIpLocal (jaringan kamera ✓)"
+                                else -> "WiFi HP: $phoneIpLocal (router — bukan WiFi kamera)"
                             },
-                            style = TextStyle(color = GOLD, fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                            style = TextStyle(color = AMBER, fontSize = 8.sp),
                             textAlign = TextAlign.Center
                         )
+                        Spacer(Modifier.height(4.dp))
+                        Text("1. Kamera: nyalakan Ctrl w/ Smartphone / Smart Remote", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        Text("2. HP: WiFi → pilih DIRECT-xxxx (password di layar kamera)", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        Text("3. Balik ke Saatiril — otomatis tersambung, live view muncul", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        Spacer(Modifier.height(5.dp))
+                        Button(
+                            onClick = { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
+                            modifier = Modifier.height(26.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = BORDER)
+                        ) {
+                            Text("Buka Setelan WiFi", style = TextStyle(color = GOLD, fontSize = 8.sp, fontWeight = FontWeight.Bold))
+                        }
                     }
                 }
 
@@ -1796,7 +1835,7 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                             when (sonyConnectionState) {
                                 SonyConnectionState.LIVEVIEW_ACTIVE -> "Aktif ✓"
                                 SonyConnectionState.CONNECTING -> "Sambung..."
-                                else -> "Error!"
+                                else -> "Cek WiFi kamera"
                             }, style = TextStyle(color = if (sonyConnectionState == SonyConnectionState.LIVEVIEW_ACTIVE) GOLD else androidx.compose.ui.graphics.Color(0xFFEF4444), fontSize = 8.sp)
                         )
                     } else { Spacer(Modifier.weight(1f)); Text("Kamera DSLR langsung", style = TextStyle(color = MUTED.copy(alpha = 0.5f), fontSize = 7.sp)) }

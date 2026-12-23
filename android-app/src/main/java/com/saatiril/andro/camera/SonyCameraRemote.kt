@@ -7,6 +7,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,7 +21,12 @@ import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.OutputStreamWriter
+import java.lang.System.currentTimeMillis
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
 import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -54,7 +62,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * No manufacturer app, no video frame grab, no USB cable.
  */
 class SonyCameraRemote(
-    private val cameraHost: String = DEFAULT_HOST,
+    private var cameraHost: String = DEFAULT_HOST,
     private val cameraPort: Int = DEFAULT_PORT,
 ) {
     companion object {
@@ -66,9 +74,11 @@ class SonyCameraRemote(
         private const val LV_HEADER_SIZE = 8
         private const val LV_START_BYTE: Byte = 0xFF.toByte()
         private const val LV_PAYLOAD_JPEG: Byte = 0x01
+
+        /** Auto-reconnect cadence while the camera is unreachable. */
+        private const val AUTO_RETRY_MS = 4000L
     }
 
-    private val baseUrl = "http://$cameraHost:$cameraPort/sony/camera"
     private val requestId = AtomicInteger(1)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -83,8 +93,61 @@ class SonyCameraRemote(
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    /** The phone's current WiFi IP (updated by the auto-connect loop) — the UI
+     *  shows it so the operator can SEE which network the phone is on:
+     *  192.168.x.x = router (wrong network), 10.0.0.x = camera's WiFi. */
+    private val _phoneIp = MutableStateFlow<String?>(null)
+    val phoneIp: StateFlow<String?> = _phoneIp.asStateFlow()
+
     private var liveviewJob: Job? = null
     private var liveviewStreamUrl: String? = null
+
+    // ─── Auto-connect engine ─────────────────────────────────────────────
+    // Keeps trying to reach the camera every few seconds while the mode is ON,
+    // so the operator can: toggle ON → go to WiFi settings → join the camera's
+    // WiFi (DIRECT-xxxx) → come back — and Saatiril connects by itself.
+    private var autoConnectJob: Job? = null
+    private var lastScanMs: Long = 0
+
+    /** Start the auto-reconnect loop: retry while ON + not LIVEVIEW_ACTIVE,
+     *  re-scan the local network for the camera periodically. */
+    fun startAutoConnect() {
+        if (autoConnectJob?.isActive == true) return
+        autoConnectJob = scope.launch {
+            Log.i(TAG, "auto-connect: watching for Sony camera (host=$cameraHost)")
+            while (isActive) {
+                _phoneIp.value = readPhoneIp()
+                if (_connectionState.value != SonyConnectionState.LIVEVIEW_ACTIVE) {
+                    val ok = connect()
+                    if (!ok) {
+                        // Camera unreachable — periodically scan the network for
+                        // it (cooldown 30s so we don't hammer the router).
+                        if (currentTimeMillis() - lastScanMs > 30_000) {
+                            lastScanMs = currentTimeMillis()
+                            val found = discoverCameraHost()
+                            if (found != null && found != cameraHost) {
+                                cameraHost = found
+                                Log.i(TAG, "auto-connect: Sony API found at $found — switching host")
+                                continue // immediate retry with the new host
+                            }
+                        }
+                        delay(AUTO_RETRY_MS)
+                    }
+                } else {
+                    // Connected — watch for live view stream breakage (the
+                    // stream reader flips state to ERROR; we reconnect).
+                    delay(3000)
+                }
+            }
+        }
+    }
+
+    /** Stop the auto-reconnect loop and disconnect from the camera. */
+    fun stopAutoConnect() {
+        autoConnectJob?.cancel()
+        autoConnectJob = null
+        scope.launch { disconnect() }
+    }
 
     // ─── JSON-RPC ─────────────────────────────────────────────────────────
 
@@ -155,7 +218,7 @@ class SonyCameraRemote(
 
             // Start live view
             val result = rpcCall("startLiveview")
-            liveviewStreamUrl = result.getJSONArray("result").getString(0)
+            liveviewStreamUrl = rewriteHost(result.getJSONArray("result").getString(0))
             Log.i(TAG, "connect: live view URL = $liveviewStreamUrl")
 
             startLiveviewStream()
@@ -256,6 +319,142 @@ class SonyCameraRemote(
             } finally {
                 conn?.disconnect()
             }
+        }
+    }
+
+    // ─── Network discovery ───────────────────────────────────────────────
+
+    /**
+     * Scan for a Sony camera API server on the phone's current network.
+     * Order: the default 10.0.0.1 (camera's own WiFi) first, then a port
+     * probe of the whole local subnet (for cameras that joined the router).
+     * Returns a reachable, JSON-RPC-verified host, or null.
+     */
+    suspend fun discoverCameraHost(): String? = withContext(Dispatchers.IO) {
+        // 1. Default camera host (camera's WiFi Direct network)
+        if (probePort(DEFAULT_HOST) && verifySonyApi(DEFAULT_HOST)) {
+            return@withContext DEFAULT_HOST
+        }
+        // 2. Scan the phone's local subnet(s) for port 10000 + Sony JSON-RPC
+        val subnets = localSubnets()
+        for (subnet in subnets) {
+            val found = scanSubnet(subnet)
+            if (found != null) return@withContext found
+        }
+        null
+    }
+
+    /** TCP-connect probe — true if the camera API port is open. */
+    private fun probePort(host: String, timeoutMs: Int = 350): Boolean {
+        return try {
+            Socket().use { s -> s.connect(InetSocketAddress(host, cameraPort), timeoutMs) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Verify the host actually speaks the Sony JSON-RPC Camera Remote API. */
+    private fun verifySonyApi(host: String): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("http://$host:$cameraPort/sony/camera").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 1500
+                readTimeout = 2000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val probe = JSONObject().apply {
+                put("method", "getEvent")
+                put("params", JSONArray().put(false))
+                put("id", 1)
+                put("version", "1.0")
+            }
+            OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(probe.toString()) }
+            if (conn.responseCode != 200) return false
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            body.contains("\"result\"") || body.contains("\"error\"")
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /** The phone's IPv4 subnets (e.g. "192.168.0"). */
+    private fun localSubnets(): List<String> {
+        val out = LinkedHashSet<String>()
+        try {
+            val enums = NetworkInterface.getNetworkInterfaces()
+            while (enums.hasMoreElements()) {
+                val ni = enums.nextElement() ?: continue
+                if (!ni.isUp || ni.isLoopback || !ni.name.startsWith("wlan")) continue
+                for (ia in ni.interfaceAddresses) {
+                    val ip = (ia.address as? Inet4Address)?.hostAddress ?: continue
+                    if (ip.startsWith("127.")) continue
+                    out.add(ip.substringBeforeLast('.'))
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out.toList()
+    }
+
+    /** Scan a /24 subnet for the Sony API — 32 hosts in parallel. */
+    private suspend fun scanSubnet(subnet: String): String? = withContext(Dispatchers.IO) {
+        var found: String? = null
+        val hosts = (1..254).map { "$subnet.$it" }
+        hosts.chunked(32).forEach { batch ->
+            if (found != null) return@forEach
+            coroutineScope {
+                batch.map { h ->
+                    async(Dispatchers.IO) {
+                        if (found == null && probePort(h)) {
+                            if (verifySonyApi(h)) found = h
+                        }
+                    }
+                }.forEach { it.await() }
+            }
+        }
+        found
+    }
+
+    /** The phone's current WiFi IPv4 address (wlan interfaces only). */
+    private fun readPhoneIp(): String? {
+        return try {
+            val enums = NetworkInterface.getNetworkInterfaces()
+            while (enums.hasMoreElements()) {
+                val ni = enums.nextElement() ?: continue
+                if (!ni.isUp || ni.isLoopback || !ni.name.startsWith("wlan")) continue
+                for (ia in ni.interfaceAddresses) {
+                    val ip = (ia.address as? Inet4Address)?.hostAddress ?: continue
+                    if (!ip.startsWith("127.")) return ip
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Rewrite a live view URL's host to the host that actually answered. Some
+     * cameras advertise their self-IP (10.0.0.1) in the live view URL even
+     * when reached over the LAN — the stream would then fail to connect.
+     */
+    private fun rewriteHost(url: String): String {
+        return try {
+            val u = URL(url)
+            if (u.host != cameraHost) {
+                val rebuilt = URL("http", cameraHost, u.port, u.file)
+                Log.i(TAG, "rewriteHost: $url → $rebuilt")
+                rebuilt.toString()
+            } else {
+                url
+            }
+        } catch (_: Exception) {
+            url
         }
     }
 

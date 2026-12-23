@@ -113,6 +113,10 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     /** Live view frames from the Sony camera — observe in the operator UI. */
     val sonyLiveviewFrame: StateFlow<android.graphics.Bitmap?> = sonyCameraRemote.liveviewFrame
     val sonyConnectionState: StateFlow<SonyConnectionState> = sonyCameraRemote.connectionState
+    /** The phone's current WiFi IP — shows WHICH network the phone is on
+     *  (192.168.x.x = router → wrong network for the camera; 10.0.0.x = the
+     *  camera's own WiFi). Updated live by the auto-connect loop. */
+    val sonyPhoneIp: StateFlow<String?> = sonyCameraRemote.phoneIp
 
     // DSLR Hot Folder: import the ACTUAL DSLR photo from MediaStore (the camera
     // transferred it via its manufacturer app / WiFi / USB OTG) instead of a
@@ -121,15 +125,18 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     private val _dslrHotFolderMode = MutableStateFlow(false)
     val dslrHotFolderMode: StateFlow<Boolean> = _dslrHotFolderMode.asStateFlow()
 
-    /** Toggle Sony WiFi Remote — connect to the camera (startRecMode + live view). */
+    /** Toggle Sony WiFi Remote — connect to the camera (startRecMode + live view).
+     *  Auto-reconnect is handled inside [SonyCameraRemote]: it keeps retrying
+     *  every 4 s while ON, so the operator can join the camera's WiFi
+     *  (DIRECT-xxxx) AFTER toggling — Saatiril connects by itself. */
     fun toggleSonyWifi() {
         val turningOn = !_sonyWifiMode.value
         _sonyWifiMode.value = turningOn
-        Log.i(TAG, "Sony WiFi mode: ${if (turningOn) "ON — connecting to camera" else "OFF"}")
+        Log.i(TAG, "Sony WiFi mode: ${if (turningOn) "ON — auto-connecting to camera" else "OFF"}")
         if (turningOn) {
-            viewModelScope.launch { sonyCameraRemote.connect() }
+            sonyCameraRemote.startAutoConnect()
         } else {
-            viewModelScope.launch { sonyCameraRemote.disconnect() }
+            sonyCameraRemote.stopAutoConnect()
         }
     }
 
@@ -1921,9 +1928,9 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         // Don't stop the server here — it should outlive the ViewModel (foreground service).
-        // Disconnect the Sony camera if it was active — standalone scope because
-        // viewModelScope is already being torn down.
-        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch { sonyCameraRemote.disconnect() }
+        // Stop the Sony auto-connect loop + disconnect the camera if it was
+        // active (stopAutoConnect is non-suspending — it spawns its own scope).
+        sonyCameraRemote.stopAutoConnect()
         super.onCleared()
     }
 }

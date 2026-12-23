@@ -389,7 +389,8 @@ fun OperatorCameraScreen(
                         contentScale = ContentScale.Fit
                     )
                 }
-                // Sony WiFi connecting status
+                // Sony WiFi connecting status — auto-retry runs every 4 s in
+                // SonyCameraRemote; guide the operator to the camera's WiFi.
                 if (sonyWifiMode && sonyConnectionState != com.saatiril.andro.camera.SonyConnectionState.LIVEVIEW_ACTIVE) {
                     Column(modifier = Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(modifier = Modifier.size(24.dp), color = GOLD, strokeWidth = 2.dp)
@@ -397,10 +398,10 @@ fun OperatorCameraScreen(
                         Text(
                             when (sonyConnectionState) {
                                 com.saatiril.andro.camera.SonyConnectionState.CONNECTING -> "Menghubungkan ke kamera Sony..."
-                                com.saatiril.andro.camera.SonyConnectionState.ERROR -> "Gagal — cek WiFi kamera"
-                                else -> "Sony WiFi"
+                                else -> "Mencari kamera (auto tiap 4 dtk) — hubungkan HP ke WiFi kamera (DIRECT-xxxx)"
                             },
-                            style = TextStyle(color = GOLD, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            style = TextStyle(color = GOLD, fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -585,7 +586,7 @@ fun OperatorCameraScreen(
                         !sonyWifiMode -> "📡 Sony WiFi Remote"
                         sonyConnectionState == com.saatiril.andro.camera.SonyConnectionState.LIVEVIEW_ACTIVE -> "📡 Sony WiFi AKTIF"
                         sonyConnectionState == com.saatiril.andro.camera.SonyConnectionState.CONNECTING -> "📡 Sony WiFi: menghubungkan..."
-                        else -> "📡 Sony WiFi: error"
+                        else -> "📡 Sony WiFi: cek WiFi kamera (DIRECT-xxxx)"
                     }
                     Text(sonyLabel,
                         modifier = Modifier.padding(vertical = 5.dp, horizontal = 6.dp).fillMaxWidth(),

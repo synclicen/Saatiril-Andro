@@ -90,6 +90,9 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
     /** Live view frames from the Sony camera (observe in UI when Sony WiFi is on). */
     val sonyLiveviewFrame: StateFlow<Bitmap?> = sonyCameraRemote.liveviewFrame
     val sonyConnectionState: StateFlow<SonyConnectionState> = sonyCameraRemote.connectionState
+    /** The phone's current WiFi IP — 192.168.x.x = router (wrong network for
+     *  the camera); 10.0.0.x = the camera's own WiFi. Live from auto-connect. */
+    val sonyPhoneIp: StateFlow<String?> = sonyCameraRemote.phoneIp
 
     // ─── Connection State ───────────────────────────────────────
 
@@ -568,15 +571,18 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         Log.i(TAG, "DSLR Hot Folder mode: ${if (_dslrHotFolderMode.value) "ON — importing actual DSLR photos" else "OFF — live-view capture"}")
     }
 
-    /** Toggle Sony WiFi Remote mode — direct DSLR control via Sony Camera Remote API. */
+    /** Toggle Sony WiFi Remote mode — direct DSLR control via Sony Camera Remote API.
+     *  Auto-reconnect lives inside [SonyCameraRemote]: keeps retrying every
+     *  4 s while ON — join the camera's WiFi (DIRECT-xxxx) anytime; Saatiril
+     *  connects by itself. */
     fun toggleSonyWifi() {
         val turningOn = !_sonyWifiMode.value
         _sonyWifiMode.value = turningOn
-        Log.i(TAG, "Sony WiFi mode: ${if (turningOn) "ON — connecting to camera" else "OFF"}")
+        Log.i(TAG, "Sony WiFi mode: ${if (turningOn) "ON — auto-connecting to camera" else "OFF"}")
         if (turningOn) {
-            viewModelScope.launch { sonyCameraRemote.connect() }
+            sonyCameraRemote.startAutoConnect()
         } else {
-            viewModelScope.launch { sonyCameraRemote.disconnect() }
+            sonyCameraRemote.stopAutoConnect()
         }
     }
 
@@ -1632,8 +1638,8 @@ class OperatorViewModel(application: Application) : AndroidViewModel(application
         socketManager.destroy()
         cameraUVCManager.destroy()
         camera2Manager.destroy()
-        // Disconnect the Sony camera if it was active — viewModelScope is
-        // already cancelled by onCleared, so use a standalone scope.
-        CoroutineScope(Dispatchers.IO).launch { sonyCameraRemote.disconnect() }
+        // Stop the Sony auto-connect loop + disconnect the camera if it was
+        // active (stopAutoConnect spawns its own IO scope — safe from onCleared).
+        sonyCameraRemote.stopAutoConnect()
     }
 }
