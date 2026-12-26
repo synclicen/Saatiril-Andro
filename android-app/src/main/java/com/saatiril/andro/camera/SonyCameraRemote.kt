@@ -538,15 +538,15 @@ class SonyCameraRemote(
      * Updates [diagnostics] + [_newGenHost] for the UI. Returns the verified
      * endpoint, or null (nothing classic found → caller may try WebSocket).
      */
-    private suspend fun resolveCameraEndpoint(): Pair<String, Int>? = withContext(Dispatchers.IO) {
-        var found: Pair<String, Int>? = null
+    private suspend fun resolveCameraEndpoint(): SonyEndpoint? = withContext(Dispatchers.IO) {
+        var found: SonyEndpoint? = null
         val newGenHosts = LinkedHashSet<String>()
         val notes = StringBuilder()
 
         for ((h, p) in PROBE_ENDPOINTS) {
             if (probePort(h, p, 400)) {
                 if (verifySonyApi(h, p)) {
-                    if (found == null) found = h to p
+                    if (found == null) found = SonyEndpoint(h, p)
                     notes.append("$h:$p API✓ ")
                 } else {
                     notes.append("$h:$p open(API✗) ")
@@ -564,7 +564,7 @@ class SonyCameraRemote(
                 notes.append("SSDP:${locations.size} ")
                 for (u in locations.take(4)) {
                     val desc = fetchDescription(u) ?: continue
-                    val seen = LinkedHashSet<Pair<String, Int>>()
+                    val seen = LinkedHashSet<Pair<String, Int>>()  // host+port parsed from the description
                     Regex("http://(\\d+\\.\\d+\\.\\d+\\.\\d+):(\\d+)").findAll(desc).forEach { m ->
                         val host = m.groupValues[1]
                         val port = m.groupValues[2].toIntOrNull() ?: return@forEach
@@ -573,7 +573,7 @@ class SonyCameraRemote(
                     for ((dh, dp) in seen) {
                         when {
                             found == null && dp in listOf(SMART_PORT, DEFAULT_PORT) && verifySonyApi(dh, dp) ->
-                                found = dh to dp
+                                found = SonyEndpoint(dh, dp)
                             dp == SOUP_PORT -> newGenHosts.add(dh)
                         }
                     }
@@ -719,8 +719,8 @@ class SonyCameraRemote(
     }
 
     /** Scan a /24 subnet: probe ports 8080 + 10000 (JSON-RPC) + 10010 (WebSocket). */
-    private suspend fun scanSubnet(subnet: String, newGenOut: MutableSet<String>): Pair<String, Int>? = withContext(Dispatchers.IO) {
-        var found: Pair<String, Int>? = null
+    private suspend fun scanSubnet(subnet: String, newGenOut: MutableSet<String>): SonyEndpoint? = withContext(Dispatchers.IO) {
+        var found: SonyEndpoint? = null
         val hosts = (1..254).map { "$subnet.$it" }
         hosts.chunked(32).forEach { batch ->
             if (found != null) return@forEach
@@ -728,10 +728,10 @@ class SonyCameraRemote(
                 batch.map { h ->
                     async(Dispatchers.IO) {
                         if (found == null && probePort(h, SMART_PORT, 300)) {
-                            if (verifySonyApi(h, SMART_PORT)) found = h to SMART_PORT
+                            if (verifySonyApi(h, SMART_PORT)) found = SonyEndpoint(h, SMART_PORT)
                         }
                         if (found == null && probePort(h, DEFAULT_PORT, 300)) {
-                            if (verifySonyApi(h, DEFAULT_PORT)) found = h to DEFAULT_PORT
+                            if (verifySonyApi(h, DEFAULT_PORT)) found = SonyEndpoint(h, DEFAULT_PORT)
                         }
                         if (probePort(h, SOUP_PORT, 300)) newGenOut.add(h)
                     }
@@ -1025,6 +1025,9 @@ class SonyCameraRemote(
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
+
+/** A discovered Sony JSON-RPC endpoint (host + port). */
+private data class SonyEndpoint(val host: String, val port: Int)
 
 /** Sony camera connection state. */
 enum class SonyConnectionState {
