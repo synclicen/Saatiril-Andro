@@ -157,6 +157,9 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     val sonyUsbModel: StateFlow<String?> = sonyUsbPtp.model
     /** Rolling diagnostics from the PTP layer (shown in the operator UI). */
     val sonyUsbDiagnostics: StateFlow<String> = sonyUsbPtp.diagnostics
+    /** Last live-view status line ("Live 1616×1080 @ 25 fps" / response code hint) —
+     *  shown ON the camera panel so a black live view is never mute. */
+    val sonyUsbLiveStatus: StateFlow<String> = sonyUsbPtp.liveStatus
     /** Fires when the photographer presses the camera's own shutter button. */
     val sonyUsbShutterEvents: kotlinx.coroutines.flow.SharedFlow<Unit> = sonyUsbPtp.physicalShutterEvents
 

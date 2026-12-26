@@ -55,13 +55,17 @@ import java.util.Locale
  *    ERROR (before it was masked as LIVEVIEW_ACTIVE → phone camera preview).
  *
  * Protocol (Sony PTP-over-USB "SDIO"):
- *  - OpenSession (0x1002) → Sony SDIO handshake (0x9201 phases 1/2/3 + 0x9202).
- *  - Live view = poll GetObject(0xFFFFC002) every 60 ms; the blob carries an
+ *  - OpenSession (0x1002) → Sony SDIO handshake (0x9201 phases 1/2/3 +
+ *    GetExtDeviceInfo 0x9202 + **GetAllExtDeviceInfo 0x9209**) — the 0x9209
+ *    call is what fully switches the camera into PC-Remote streaming.
+ *  - Live view = poll GetObject(0xFFFFC002) every 25 ms; the blob carries an
  *    8-byte header (u32 jpegOffset + u32 jpegSize) + JPEG payload.
  *  - App shutter = SetControlDevice(0x9207) with props 0xD2C1 (S1) / 0xD2C2 (S2).
  *  - Physical shutter = PTP interrupt endpoint emits ObjectAdded events
  *    (0x4002 / 0xC201) → [physicalShutterEvents] → UI downloads the photo.
  *  - Photo download = GetObjectInfo/GetObject with the magic handle 0xFFFFC001.
+ *  - [liveStatus] surfaces the last PTP status line (fps / response code) to
+ *    the operator UI — a black live view is never silent.
  */
 class SonyUsbPtp(private val context: Context) {
 
@@ -82,6 +86,7 @@ class SonyUsbPtp(private val context: Context) {
         // ── Sony vendor ("SDIO") operations ──
         private const val OP_SONY_SDIO_CONNECT = 0x9201        // 37377 — phases 1/2/3
         private const val OP_SONY_GET_EXT_DEVICE_INFO = 0x9202 // 37378 — param 200 / 300
+        private const val OP_SONY_GET_ALL_EXT_DEVICE_INFO = 0x9209 // 37385 — ALL ext device info
         private const val OP_SONY_CONTROL_DEVICE = 0x9207      // 37383 — SetControlDevice
 
         // ── Sony device properties (via SetControlDevice) — FIXED: 0xD2C1/0xD2C2 ──
@@ -99,6 +104,7 @@ class SonyUsbPtp(private val context: Context) {
         // ── PTP response codes ──
         private const val RESP_OK = 0x2001                    // 8193
         private const val RESP_OPERATION_NOT_SUPPORTED = 0x2005 // 8197
+        private const val RESP_DEVICE_BUSY = 0x2019              // 8217 — back off 110 ms
         private const val RESP_SESSION_ALREADY_OPEN = 0x2026    // 8222
 
         // ── Container types ──
@@ -119,9 +125,13 @@ class SonyUsbPtp(private val context: Context) {
         private const val EP_DIR_OUT = 0
 
         // ── Audited timings ──
-        private const val LIVEVIEW_POLL_MS = 60L              // audited frame interval
-        private const val LIVEVIEW_GET_TIMEOUT = 1800        // audited
-        private const val CAPTURE_POLL_TIMEOUT_MS = 20_000L  // audited
+        private const val LIVEVIEW_POLL_MS = 25L               // audited loop interval (40 fps max)
+        private const val LIVEVIEW_NULL_DELAY_MS = 60L         // audited: null response → 60 ms
+        private const val LIVEVIEW_BUSY_DELAY_MS = 110L        // audited: 0x2019 DeviceBusy → 110 ms
+        private const val LIVEVIEW_CAPTURING_DELAY_MS = 80L   // audited: skip while capturing
+        private const val LIVEVIEW_GET_TIMEOUT = 1800          // audited
+        private const val LIVEVIEW_RECOVER_ERRORS = 15         // audited: clear HALT + 250 ms
+        private const val CAPTURE_POLL_TIMEOUT_MS = 20_000L    // audited
         private const val PHYSICAL_DOWNLOAD_TIMEOUT_MS = 15_000L // audited
     }
 
@@ -137,6 +147,12 @@ class SonyUsbPtp(private val context: Context) {
 
     private val _diagnostics = MutableStateFlow("")
     val diagnostics: StateFlow<String> = _diagnostics.asStateFlow()
+
+    /** Last live-view status line (fps / response code / hint) — always visible
+     *  in the operator UI while the USB tether is on, so a BLACK view is never
+     *  mute: the operator sees exactly what the camera is answering. */
+    private val _liveStatus = MutableStateFlow("")
+    val liveStatus: StateFlow<String> = _liveStatus.asStateFlow()
 
     private val _physicalShutterEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
     val physicalShutterEvents: SharedFlow<Unit> = _physicalShutterEvents.asSharedFlow()
@@ -330,11 +346,11 @@ class SonyUsbPtp(private val context: Context) {
                 val classes = device.allInterfaces().map { it.interfaceClass }
                 val msg = when {
                     classes.contains(USB_CLASS_MASS_STORAGE) ->
-                        "Kamera Sony terdeteksi dalam mode Mass Storage (MSC), bukan PC Remote. Di kamera: Menu → Setup → USB Connection → 'PC Remote', lalu cabut & colok ulang kabel."
+                        "Kamera Sony terdeteksi dalam mode Mass Storage (MSC), bukan PC Remote. Di kamera: Menu → Setup → USB Connection → 'PC Remote', USB LUN = 'Single', lalu cabut & colok ulang kabel."
                     classes.contains(USB_CLASS_UVC) ->
                         "Kamera Sony terdeteksi dalam mode USB Streaming (UVC Webcam), bukan PTP PC Remote. Ubah mode USB kamera ke 'PC Remote'."
                     else ->
-                        "Antarmuka PTP Still Image (Class 0x06) tidak ditemukan. Pastikan USB Connection kamera diset ke 'PC Remote'."
+                        "Antarmuka PTP Still Image (Class 0x06) tidak ditemukan. Pastikan USB Connection kamera diset ke 'PC Remote' & USB LUN = 'Single'."
                 }
                 throw IllegalStateException(msg)
             }
@@ -402,9 +418,10 @@ class SonyUsbPtp(private val context: Context) {
                 _connectionState.value = SonyConnectionState.LIVEVIEW_ACTIVE
             } else {
                 // Audited behavior: without SDIO there is no live view / shutter —
-                // surface as ERROR (with the audited hint) instead of masking it.
+                // surface as ERROR (with the audited hint incl. USB LUN) instead
+                // of masking it.
                 _connectionState.value = SonyConnectionState.ERROR
-                logDiag("Handshake SDIO belum berhasil. Pastikan USB Connection = PC Remote & layar kamera aktif.")
+                logDiag("Handshake SDIO belum berhasil. Pastikan USB Connection = 'PC Remote', USB LUN = 'Single', dan layar kamera aktif.")
             }
         } catch (e: Exception) {
             logDiag("Gagal USB PTP: ${e.message}")
@@ -490,8 +507,14 @@ class SonyUsbPtp(private val context: Context) {
     /**
      * Audited Sony SDIO handshake:
      * phase 1 [1,0,0] → 60ms → phase 2 [2,0,0] → 60ms →
-     * GetExtDeviceInfo(200|300) → phase 3 [3,0,0] → 150ms.
-     * Success = all three phases responded OK.
+     * GetExtDeviceInfo(200|300) → phase 3 [3,0,0] → 150ms →
+     * **GetAllExtDeviceInfo(0x9209, no params)** — the step that actually
+     * switches the camera into full PC-Remote streaming (live-view handle
+     * 0xFFFFC002 + the PC photo queue 0xFFFFC001). Missing this step is
+     * exactly the "handshake OK but black live view / empty PC queue"
+     * failure: the session answers commands but never starts streaming.
+     * Optional per the audit — a failure is logged, not fatal.
+     * Success = phase 1 (OK or SessionAlreadyOpen) && phases 2+3 OK.
      */
     private suspend fun initSonySdioHandshake(): Boolean {
         return try {
@@ -522,7 +545,25 @@ class SonyUsbPtp(private val context: Context) {
                 logDiag("SDIO phase 3: 0x${p3?.responseCode?.toString(16) ?: "?"}")
                 delay(150)
 
-                (p1?.responseCode == RESP_OK) && (p2?.responseCode == RESP_OK) && (p3?.responseCode == RESP_OK)
+                // ── Audited: GetAllExtDeviceInfo(0x9209), EMPTY params, 3 s —
+                // the enumerate/subscribe step that activates the remote
+                // services. Optional (runCatching) but always attempted. ──
+                val allExt = runCatching {
+                    sendCommandAndReceive(OP_SONY_GET_ALL_EXT_DEVICE_INFO, intArrayOf(), 3000)
+                }.getOrNull()
+                if (allExt != null) {
+                    logDiag("SDIO GetAllExtDeviceInfo: 0x${allExt.responseCode.toString(16)} (${allExt.data.size}B)")
+                } else {
+                    logDiag("SDIO GetAllExtDeviceInfo opsional dilewati — cek kabel / mode PC Remote")
+                }
+
+                fun ok(r: PtpResult?) = r?.responseCode == RESP_OK
+                fun okOrAlready(r: PtpResult?) =
+                    r?.responseCode == RESP_OK || r?.responseCode == RESP_SESSION_ALREADY_OPEN
+                val success = okOrAlready(p1) && ok(p2) && ok(p3)
+                logDiag(if (success) "Sony PC Remote (SDIO v${sdioVersion / 100}) siap untuk Live View."
+                        else "SDIO ditolak (pastikan dial/menu Sony di mode pemotretan & USB = PC Remote).")
+                success
             }
         } catch (e: Exception) {
             Log.w(TAG, "SDIO handshake error: ${e.message}")
@@ -530,8 +571,25 @@ class SonyUsbPtp(private val context: Context) {
         }
     }
 
-    // ─── Live view: poll GetObject(0xFFFFC002) every 60 ms (audited) ────────
+    // ─── Live view: poll GetObject(0xFFFFC002) — audited timings ──────────────
 
+    /**
+     * Audited 1:1 live-view loop:
+     *  - capturing → delay(80) and skip
+     *  - withLock { optional GetObjectInfo preflight (disable on 0x2005);
+     *    GetObject(0xFFFFC002, 1800) }
+     *  - null response → delay(60)
+     *  - OK + data → extract JPEG → decode → publish frame (+fps status line)
+     *  - JPEG markers missing → every 25th: "Frame diterima (NB) namun marker
+     *    JPEG tidak ditemukan."
+     *  - response 0x2019 DeviceBusy → delay(110) (do NOT count as error)
+     *  - other non-OK → consecutiveErrors++; on change / every 20th:
+     *    "Live View respons 0x{code}. Pastikan layar kamera aktif & mode Foto
+     *    (bukan Playback)."; null/exception → "Live View menunggu respons ({msg})."
+     *  - 15 consecutive errors → CLEAR HALT on bulk-IN + delay(250) + reset
+     *    counter (audited recovery — no handshake re-run)
+     *  - loop interval: 25 ms (audited)
+     */
     private fun startLiveviewPolling() {
         streamJob?.cancel()
         streamJob = scope.launch(Dispatchers.IO) {
@@ -539,17 +597,25 @@ class SonyUsbPtp(private val context: Context) {
             var frameCount = 0
             var fpsWindowStart = SystemClock.elapsedRealtime()
             var consecutiveErrors = 0
-            var lastLoggedCode = 0
-            logDiag("Live view mulai (polling PTP 60 ms)...")
+            var lastLoggedCode = Int.MIN_VALUE
+            logLiveStatus("Meminta frame Live View dari Sony...")
+            logDiag("Live view mulai (polling PTP ${LIVEVIEW_POLL_MS} ms)...")
             while (isActive && connection != null) {
                 if (isCapturingPhoto) {
-                    delay(LIVEVIEW_POLL_MS)
+                    delay(LIVEVIEW_CAPTURING_DELAY_MS)
                     continue
                 }
-                val resp: PtpResult? = try {
+                // Audited: null-due-to-skip → plain delay(60); a THROWN command →
+                // error path with the exception message; non-OK → error path with
+                // the response code; DeviceBusy → 110 ms back-off.
+                var skipped = false
+                var resp: PtpResult? = null
+                var respError: Throwable? = null
+                try {
                     ioMutex.withLock {
-                        if (isCapturingPhoto) null
-                        else {
+                        if (isCapturingPhoto) {
+                            skipped = true
+                        } else {
                             // Optional preflight (audited: disable only on 0x2005).
                             if (useObjectInfoPreflight) {
                                 val pre = runCatching {
@@ -559,46 +625,73 @@ class SonyUsbPtp(private val context: Context) {
                                     useObjectInfoPreflight = false
                                 }
                             }
-                            runCatching {
+                            val r = runCatching {
                                 sendCommandAndReceive(OP_GET_OBJECT, intArrayOf(HANDLE_SONY_LIVEVIEW), LIVEVIEW_GET_TIMEOUT)
-                            }.getOrNull()
+                            }
+                            r.fold({ ptp -> resp = ptp }, { t -> respError = t })
                         }
                     }
-                } catch (_: Exception) {
-                    null
+                } catch (e: Exception) {
+                    respError = e
                 }
-                delay(LIVEVIEW_POLL_MS)
-                if (resp != null && resp.responseCode == RESP_OK && resp.data.isNotEmpty()) {
-                    val jpegBytes = extractEmbeddedJpeg(resp.data)
+                if (skipped) {
+                    delay(LIVEVIEW_NULL_DELAY_MS)
+                    continue
+                }
+                val r0 = resp   // local snapshot — smart-castable
+                if (r0 != null && r0.responseCode == RESP_OK && r0.data.isNotEmpty()) {
+                    val jpegBytes = extractEmbeddedJpeg(r0.data)
                     if (jpegBytes != null && jpegBytes.isNotEmpty()) {
                         val bmp = runCatching { BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) }.getOrNull()
                         if (bmp != null) {
                             _liveFrame.value = bmp
                             frameCount++
                             consecutiveErrors = 0
+                            lastLoggedCode = Int.MIN_VALUE
                             val now = SystemClock.elapsedRealtime()
                             if (now - fpsWindowStart >= 1000) {
                                 val fps = frameCount * 1000L / (now - fpsWindowStart)
-                                logDiag("Live view ${bmp.width}x${bmp.height} @ ${fps} fps")
+                                logLiveStatus("Live ${bmp.width}×${bmp.height} @ ${fps} fps")
                                 frameCount = 0
                                 fpsWindowStart = now
                             }
                         }
+                    } else {
+                        // Data arrived but no JPEG markers — audited: log every 25th.
+                        if (consecutiveErrors % 25 == 0) {
+                            logLiveStatus("Frame diterima (${r0.data.size}B) namun marker JPEG tidak ditemukan.")
+                        }
+                        consecutiveErrors++
                     }
+                } else if (r0 != null && r0.responseCode == RESP_DEVICE_BUSY) {
+                    // Audited: DeviceBusy → back off 110 ms, not an error.
+                    delay(LIVEVIEW_BUSY_DELAY_MS)
+                    continue
                 } else {
-                    val code = resp?.responseCode ?: -1
-                    if (code != lastLoggedCode) {
-                        logDiag("Live view kode 0x${code.toString(16)} (${resp?.data?.size ?: 0}B)")
-                        lastLoggedCode = code
-                    }
+                    val code = r0?.responseCode ?: -1
                     consecutiveErrors++
-                    // Sustained failure → re-run the SDIO handshake once (audited restart).
-                    if (consecutiveErrors >= 25) {
-                        consecutiveErrors = 0
-                        logDiag("Live view tersendat — menjalankan ulang handshake SDIO...")
-                        runCatching { initSonySdioHandshake() }
+                    if (code != lastLoggedCode || consecutiveErrors % 20 == 0) {
+                        lastLoggedCode = code
+                        if (r0 == null) {
+                            val msg = respError?.message ?: "timeout"
+                            logLiveStatus("Live View menunggu respons ($msg).")
+                        } else {
+                            logLiveStatus("Live View respons 0x${code.toString(16)}. Pastikan layar kamera aktif & mode Foto (bukan Playback).")
+                        }
                     }
                 }
+                // Audited recovery: sustained errors → clear HALT + 250 ms.
+                if (consecutiveErrors >= LIVEVIEW_RECOVER_ERRORS) {
+                    consecutiveErrors = 0
+                    val conn = connection
+                    val inEp = epIn
+                    if (conn != null && inEp != null) {
+                        logDiag("Live view tersendat — CLEAR HALT bulk-IN + tunggu 250ms...")
+                        runCatching { clearEndpointHalt(conn, inEp) }
+                    }
+                    delay(250)
+                }
+                delay(LIVEVIEW_POLL_MS)
             }
         }
     }
@@ -655,16 +748,21 @@ class SonyUsbPtp(private val context: Context) {
                     throw IllegalStateException("InitiateCapture gagal: 0x${r.responseCode.toString(16)}")
                 }
             } else {
-                // Audited Sony SDIO double-press sequence.
+                // Audited Sony SDIO double-press sequence. Control-command
+                // failures are logged (they were fully silent before — the
+                // operator could not tell a rejected shutter from a lost cable).
                 ioMutex.withLock {
                     runCatching { sendControlCommand(PROP_SONY_SHUTTER_S2, 1) }
+                        .onFailure { logDiag("S2 tekan gagal: ${it.message}") }
                     runCatching { sendControlCommand(PROP_SONY_SHUTTER_S1, 1) }
+                        .onFailure { logDiag("S1 tekan gagal: ${it.message}") }
                 }
                 delay(60)
                 val s1Ok = runCatching { ioMutex.withLock { sendControlCommand(PROP_SONY_SHUTTER_S1, 2) } }.isSuccess
                 logDiag(if (s1Ok) "AF S1 ditekan..." else "S1 dilewati (mode fokus manual?), lanjut S2...")
                 delay(350)
                 runCatching { ioMutex.withLock { sendControlCommand(PROP_SONY_SHUTTER_S2, 2) } }
+                    .onFailure { logDiag("S2 lepas gagal: ${it.message}") }
                 delay(220)
                 ioMutex.withLock {
                     runCatching { sendControlCommand(PROP_SONY_SHUTTER_S2, 1) }
@@ -714,6 +812,7 @@ class SonyUsbPtp(private val context: Context) {
         val startMs = SystemClock.elapsedRealtime()
         var lastInfoSize = 0L
         var lastRespCode = -1
+        var lastInfoCode = -1
         while (SystemClock.elapsedRealtime() - startMs < timeoutTotalMs && connection != null) {
             try {
                 val bytes: ByteArray? = ioMutex.withLock {
@@ -722,6 +821,13 @@ class SonyUsbPtp(private val context: Context) {
                     val info = runCatching {
                         sendCommandAndReceive(OP_GET_OBJECT_INFO, intArrayOf(HANDLE_SONY_CAPTURED), 1500)
                     }.getOrNull()
+                    if (info == null) {
+                        // Transport error — remember it for the timeout message.
+                        lastRespCode = -1
+                        lastInfoCode = -1
+                    } else {
+                        lastInfoCode = info.responseCode
+                    }
                     if (info != null && info.responseCode == RESP_OK && info.data.size >= 12) {
                         val size = ByteBuffer.wrap(info.data, 8, 4).order(ByteOrder.LITTLE_ENDIAN)
                             .int.toLong() and 0xFFFFFFFFL
@@ -754,7 +860,7 @@ class SonyUsbPtp(private val context: Context) {
             delay(220)
         }
         throw IllegalStateException(
-            "Waktu tunggu habis saat mengambil foto dari Sony (info=${lastInfoSize}B, kode=0x${lastRespCode.toString(16)}). " +
+            "Waktu tunggu habis saat mengambil foto dari Sony (info=${lastInfoSize}B, antrean=0x${lastInfoCode.toString(16)}, kode=0x${lastRespCode.toString(16)}). " +
                 "Pastikan di kamera: Menu → PC Remote Settings → Still Img. Save Dest. = 'PC+Camera' atau 'PC Only', dan format = JPEG."
         )
     }
@@ -1022,6 +1128,7 @@ class SonyUsbPtp(private val context: Context) {
         streamJob?.cancel(); streamJob = null
         eventDrainJob?.cancel(); eventDrainJob = null
         _liveFrame.value = null
+        _liveStatus.value = ""
         isSonySdioActive = false
         isCapturingPhoto = false
         val conn = connection
@@ -1056,6 +1163,12 @@ class SonyUsbPtp(private val context: Context) {
         while (diagLines.size > 8) diagLines.removeFirst()
         _diagnostics.value = diagLines.joinToString("\n")
         Log.d(TAG, message)
+    }
+
+    /** Update the always-visible live status line (and the diagnostics log). */
+    private fun logLiveStatus(message: String) {
+        _liveStatus.value = message
+        logDiag(message)
     }
 }
 

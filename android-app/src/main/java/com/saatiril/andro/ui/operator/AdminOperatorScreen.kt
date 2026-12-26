@@ -139,6 +139,10 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
     val sonyUsbState by viewModel.sonyUsbState.collectAsState()
     val sonyUsbModel by viewModel.sonyUsbModel.collectAsState()
     val sonyUsbDiagnostics by viewModel.sonyUsbDiagnostics.collectAsState()
+    // Last PTP live-status line (fps / response code / hint) — rendered ON the
+    // camera panel so a black Sony live view is never silent (AlphaBooth-style
+    // exposure hint on the preview).
+    val sonyUsbLiveStatus by viewModel.sonyUsbLiveStatus.collectAsState()
     val dslrHotFolderMode by viewModel.dslrHotFolderMode.collectAsState()
     val frameBitmap by viewModel.frameBitmap.collectAsState()
     // Observe the UVC's negotiated preview size as state so the FILL Matrix
@@ -1289,6 +1293,32 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                         modifier = Modifier.fillMaxSize().graphicsLayer(scaleX = if (mirror) -1f else 1f),
                         contentScale = ContentScale.Fit
                     )
+                }
+                // ── Sony USB live-status chip — ALWAYS visible while the tether
+                // is ON (top-center of the preview). Shows the last PTP status
+                // line: "Live 1616×1080 @ 25 fps" when streaming, or exactly WHY
+                // it is black (response code / marker hint / waiting). A black
+                // live view is never silent — the operator can read the camera's
+                // answer off the screen. ──
+                if (sonyUsbMode && sonyUsbState == SonyConnectionState.LIVEVIEW_ACTIVE) {
+                    val usbStatusLocal = sonyUsbLiveStatus
+                    if (usbStatusLocal.isNotEmpty()) {
+                        val streaming = usbStatusLocal.startsWith("Live ")
+                        Text(
+                            usbStatusLocal,
+                            modifier = Modifier.align(Alignment.TopCenter)
+                                .padding(top = 22.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color.Black.copy(alpha = 0.65f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            style = TextStyle(
+                                color = if (streaming) GREEN else GOLD,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
                 // ── Sony USB connecting / guidance panel — the cable is in but
                 // the PTP session / live view isn't up yet: show the state +
