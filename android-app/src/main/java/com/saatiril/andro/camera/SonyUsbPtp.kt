@@ -8,7 +8,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
@@ -105,6 +104,13 @@ class SonyUsbPtp(private val context: Context) {
         const val SONY_VENDOR_ID = 0x054C                    // 1356
         private const val USB_CLASS_PTP = 6
         private const val USB_CLASS_VENDOR = 255
+
+        // Endpoint types/directions as raw ints (the audited implementation
+        // compares against the numeric values — immune to SDK naming).
+        private const val EP_TYPE_BULK = 2
+        private const val EP_TYPE_INTERRUPT = 3
+        private const val EP_DIR_IN = 128                    // 0x80
+        private const val EP_DIR_OUT = 0
 
         private const val LIVEVIEW_POLL_MS = 80L             // ≈12.5 fps cap (audited value)
         private const val LIVEVIEW_GET_TIMEOUT = 1800        // ms (audited value)
@@ -238,9 +244,9 @@ class SonyUsbPtp(private val context: Context) {
         var hasOut = false
         for (i in 0 until intf.endpointCount) {
             val ep = intf.getEndpoint(i)
-            if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
-                if (ep.direction == UsbConstants.USB_DIR_IN) hasIn = true
-                if (ep.direction == UsbConstants.USB_DIR_OUT) hasOut = true
+            if (ep.type == EP_TYPE_BULK) {
+                if (ep.direction == EP_DIR_IN) hasIn = true
+                if (ep.direction == EP_DIR_OUT) hasOut = true
             }
         }
         return hasIn && hasOut
@@ -311,9 +317,9 @@ class SonyUsbPtp(private val context: Context) {
             for (i in 0 until intf.endpointCount) {
                 val ep = intf.getEndpoint(i)
                 when {
-                    ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_OUT -> out = ep
-                    ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_IN -> inp = ep
-                    ep.type == UsbConstants.USB_ENDPOINT_XFER_INTERRUPT && ep.direction == UsbConstants.USB_DIR_IN -> intp = ep
+                    ep.type == EP_TYPE_BULK && ep.direction == EP_DIR_OUT -> out = ep
+                    ep.type == EP_TYPE_BULK && ep.direction == EP_DIR_IN -> inp = ep
+                    ep.type == EP_TYPE_INTERRUPT && ep.direction == EP_DIR_IN -> intp = ep
                 }
             }
             if (out == null || inp == null) throw IllegalStateException("Endpoint bulk PTP tidak lengkap.")
