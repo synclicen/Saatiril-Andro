@@ -39,6 +39,16 @@
     <usb-device vendor-id="5965" />   <!-- Elgato (0x174D) -->
 
     <!-- ═══════════════════════════════════════════════════════════════
+         Sony Alpha cameras (PC Remote / PTP over USB-C cable) — vendor
+         1356 (0x054C) + any PTP/Imaging-class device (class 6 / subclass 1).
+         Used by the Sony USB toggle (SonyUsbPtp) for the auto-attach
+         permission dialog.
+         ═══════════════════════════════════════════════════════════════ -->
+    <usb-device vendor-id="1356" />
+    <usb-device class="6" subclass="1" protocol="1" />
+    <usb-device class="6" subclass="1" />
+
+    <!-- ═══════════════════════════════════════════════════════════════
          BROAD CATCH-ALL: Any USB device with video class interface.
          This ensures even unknown capture cards get detected.
          The app's isUVCDevice() method does further filtering.

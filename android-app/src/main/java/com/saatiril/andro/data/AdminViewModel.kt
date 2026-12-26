@@ -14,6 +14,7 @@ import com.saatiril.andro.camera.Camera2Manager
 import com.saatiril.andro.camera.DslrPhotoImporter
 import com.saatiril.andro.camera.SonyCameraRemote
 import com.saatiril.andro.camera.SonyConnectionState
+import com.saatiril.andro.camera.SonyUsbPtp
 import com.saatiril.andro.camera.UVCCameraManager
 import com.saatiril.andro.server.ClientInfo
 import com.saatiril.andro.server.SaatirilServer
@@ -123,6 +124,26 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
      *  what the camera actually says (A7 IV era protocol). */
     val sonySoupLog: StateFlow<String?> = sonyCameraRemote.soupLog
 
+    // ─── Sony USB (PC mode over the USB-C cable) ────────────────────────
+    // The audited AlphaBooth recipe: the camera is tethered with a USB-C
+    // cable in "PC Remote" mode and spoken to with Sony PTP-over-USB.
+    // Live view = polled GetObject(0xFFFFC002); the shutter is driven with
+    // the S1/S2 props; and the camera's PHYSICAL shutter button emits
+    // ObjectAdded events on the interrupt endpoint → sonyUsbShutterEvents.
+    // No WiFi needed — one cable does everything.
+    val sonyUsbPtp = SonyUsbPtp(application)
+    private val _sonyUsbMode = MutableStateFlow(false)
+    val sonyUsbMode: StateFlow<Boolean> = _sonyUsbMode.asStateFlow()
+    /** Live view frames over USB (same rendering path as the WiFi frames). */
+    val sonyUsbLiveviewFrame: StateFlow<android.graphics.Bitmap?> = sonyUsbPtp.liveviewFrame
+    val sonyUsbState: StateFlow<SonyConnectionState> = sonyUsbPtp.connectionState
+    /** Camera model (e.g. ILCE-7M4) once the PTP session is open. */
+    val sonyUsbModel: StateFlow<String?> = sonyUsbPtp.model
+    /** Rolling diagnostics from the PTP layer (shown in the operator UI). */
+    val sonyUsbDiagnostics: StateFlow<String> = sonyUsbPtp.diagnostics
+    /** Fires when the photographer presses the camera's own shutter button. */
+    val sonyUsbShutterEvents: kotlinx.coroutines.flow.SharedFlow<Unit> = sonyUsbPtp.physicalShutterEvents
+
     // DSLR Hot Folder: import the ACTUAL DSLR photo from MediaStore (the camera
     // transferred it via its manufacturer app / WiFi / USB OTG) instead of a
     // live-view frame grab. True DSLR quality (24 MP).
@@ -136,12 +157,37 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
      *  (DIRECT-xxxx) AFTER toggling — Saatiril connects by itself. */
     fun toggleSonyWifi() {
         val turningOn = !_sonyWifiMode.value
+        if (turningOn) {
+            // One transport at a time — stop the USB tether first.
+            _sonyUsbMode.value = false
+            viewModelScope.launch { sonyUsbPtp.disconnect() }
+        }
         _sonyWifiMode.value = turningOn
         Log.i(TAG, "Sony WiFi mode: ${if (turningOn) "ON — auto-connecting to camera" else "OFF"}")
         if (turningOn) {
             sonyCameraRemote.startAutoConnect()
         } else {
             sonyCameraRemote.stopAutoConnect()
+        }
+    }
+
+    /** Toggle Sony USB (PC mode) — tether the camera with the USB-C cable.
+     *  Requests USB permission if needed, then opens the PTP session, runs
+     *  the Sony SDIO handshake and starts live view + physical-shutter
+     *  detection. */
+    fun toggleSonyUsb() {
+        val turningOn = !_sonyUsbMode.value
+        if (turningOn) {
+            // One transport at a time — stop the WiFi auto-connect first.
+            _sonyWifiMode.value = false
+            sonyCameraRemote.stopAutoConnect()
+            _sonyUsbMode.value = true
+            Log.i(TAG, "Sony USB (PC mode): ON — requesting camera")
+            sonyUsbPtp.requestConnect(null)
+        } else {
+            _sonyUsbMode.value = false
+            Log.i(TAG, "Sony USB (PC mode): OFF")
+            viewModelScope.launch { sonyUsbPtp.disconnect() }
         }
     }
 
@@ -1936,6 +1982,8 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         // Stop the Sony auto-connect loop + disconnect the camera if it was
         // active (stopAutoConnect is non-suspending — it spawns its own scope).
         sonyCameraRemote.stopAutoConnect()
+        // Sony USB: disconnect + unregister the USB receiver (own scope).
+        sonyUsbPtp.release()
         super.onCleared()
     }
 }

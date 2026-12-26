@@ -132,6 +132,13 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
     val sonyPhoneIp by viewModel.sonyPhoneIp.collectAsState()
     val sonyDiagnostics by viewModel.sonyDiagnostics.collectAsState()
     val sonySoupLog by viewModel.sonySoupLog.collectAsState()
+    // Sony USB (PC mode over the USB-C cable) states — the tethered-camera
+    // transport with live view + physical shutter over one cable.
+    val sonyUsbMode by viewModel.sonyUsbMode.collectAsState()
+    val sonyUsbFrame by viewModel.sonyUsbLiveviewFrame.collectAsState()
+    val sonyUsbState by viewModel.sonyUsbState.collectAsState()
+    val sonyUsbModel by viewModel.sonyUsbModel.collectAsState()
+    val sonyUsbDiagnostics by viewModel.sonyUsbDiagnostics.collectAsState()
     val dslrHotFolderMode by viewModel.dslrHotFolderMode.collectAsState()
     val frameBitmap by viewModel.frameBitmap.collectAsState()
     // Observe the UVC's negotiated preview size as state so the FILL Matrix
@@ -350,6 +357,37 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                 isCapturing = true
                 captureStatus = "saving"  // Show progress bar overlay
                 scope.launch(Dispatchers.Default) {
+                    // ── Sony USB (PC mode): capture the ACTUAL photo over the
+                    // USB-C cable — PTP half-press (AF) + full press, then the
+                    // full-res JPEG is pulled from the camera's PC queue.
+                    // Same 24 MP output as the WiFi path, no WiFi needed. ──
+                    if (sonyUsbMode && sonyUsbState == SonyConnectionState.LIVEVIEW_ACTIVE) {
+                        try {
+                            val bytes = viewModel.sonyUsbPtp.capturePhotoBytes()
+                            val sonyBitmap = if (bytes != null) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
+                            if (sonyBitmap != null && activeStudent != null) {
+                                val projS = project
+                                val processedS = if (projS != null)
+                                    try { CameraCapture.processFrame(sonyBitmap, projS.config, frameBitmap) } catch (e: Exception) { sonyBitmap }
+                                else sonyBitmap
+                                val base64S = CameraCapture.bitmapToBase64(processedS)
+                                if (sonyBitmap != processedS) try { sonyBitmap.recycle() } catch (_: Exception) {}
+                                try { processedS.recycle() } catch (_: Exception) {}
+                                withContext(Dispatchers.Main) {
+                                    showFlash = true
+                                    scope.launch { delay(200); showFlash = false }
+                                    viewModel.handleLocalCapture(activeStudent!!, base64S, activeChannel)
+                                }
+                            } else {
+                                withContext(Dispatchers.Main) { captureError = "Sony USB: tidak ada foto yang kembali — cek kabel & mode PC Remote." }
+                            }
+                        } catch (e: Exception) {
+                            withContext(Dispatchers.Main) { captureError = "Sony USB gagal: ${e.message}" }
+                        } finally {
+                            withContext(Dispatchers.Main) { isCapturing = false }
+                        }
+                        return@launch
+                    }
                     // ── Sony WiFi Remote: capture the ACTUAL photo from the Sony
                     // camera (actTakePicture → download full-res 24 MP JPEG).
                     // This bypasses the TextureView entirely — no frame grab. ──
@@ -812,6 +850,48 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
     val currentProject by rememberUpdatedState(project)
     val currentFrameBitmap by rememberUpdatedState(frameBitmap)
 
+    // ── Sony USB PHYSICAL SHUTTER: the photographer presses the REAL shutter
+    // button on the camera body. The PTP interrupt endpoint reports ObjectAdded
+    // → sonyUsbShutterEvents fires → download the full-res photo from the
+    // camera's PC queue and save it for the active student. No countdown —
+    // the shot is already taken; this is the classic photobooth DSLR flow. ──
+    LaunchedEffect(sonyUsbMode) {
+        if (!sonyUsbMode) return@LaunchedEffect
+        viewModel.sonyUsbShutterEvents.collect {
+            val student = currentActiveStudent
+            if (student != null && !isCapturing && timerCountdown == null) {
+                isCapturing = true
+                captureStatus = "saving"  // Show progress bar overlay
+                scope.launch(Dispatchers.Default) {
+                    try {
+                        val bytes = viewModel.sonyUsbPtp.downloadPendingPhysicalPhoto()
+                        val bmp = if (bytes != null) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
+                        if (bmp != null) {
+                            val proj = currentProject
+                            val processed = if (proj != null)
+                                try { CameraCapture.processFrame(bmp, proj.config, currentFrameBitmap) } catch (e: Exception) { bmp }
+                            else bmp
+                            val base64 = CameraCapture.bitmapToBase64(processed)
+                            if (bmp != processed) try { bmp.recycle() } catch (_: Exception) {}
+                            try { processed.recycle() } catch (_: Exception) {}
+                            withContext(Dispatchers.Main) {
+                                showFlash = true
+                                scope.launch { delay(200); showFlash = false }
+                                viewModel.handleLocalCapture(student, base64, currentActiveChannel)
+                            }
+                        } else {
+                            withContext(Dispatchers.Main) { captureError = "Sony USB: foto tidak muncul di antrean PC." }
+                        }
+                    } catch (e: Exception) {
+                        withContext(Dispatchers.Main) { captureError = "Sony USB: ${e.message}" }
+                    } finally {
+                        withContext(Dispatchers.Main) { isCapturing = false }
+                    }
+                }
+            }
+        }
+    }
+
     DisposableEffect(shutterMode) {
         if (shutterMode == "hand") {
             com.saatiril.andro.camera.HandTriggerDetector.onHandLeft = {
@@ -1186,18 +1266,60 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                     }
                 )
 
-                // ── Sony WiFi live view ── when Sony WiFi mode is on and frames
-                // are arriving, show the Sony camera's live view on top of the
-                // TextureView (which has no signal in Sony mode — the built-in
-                // camera is not the live view source anymore).
-                val sonyFrame = sonyLiveviewFrame  // local val — safe smart-cast (delegated state props can't smart-cast directly)
-                if (sonyWifiMode && sonyFrame != null && !sonyFrame.isRecycled) {
+                // ── Sony live view (USB PC mode has priority — frames arrive
+                // over the USB-C cable; otherwise the WiFi frames) ──
+                val usbFrameLocal = sonyUsbFrame
+                val sonyFrame = when {
+                    sonyUsbMode && usbFrameLocal != null -> usbFrameLocal
+                    else -> sonyLiveviewFrame  // WiFi path
+                }  // local val — safe smart-cast (delegated state props can't smart-cast directly)
+                if ((sonyWifiMode || sonyUsbMode) && sonyFrame != null && !sonyFrame.isRecycled) {
                     Image(
                         bitmap = sonyFrame.asImageBitmap(),
                         contentDescription = "Sony Live View",
                         modifier = Modifier.fillMaxSize().graphicsLayer(scaleX = if (mirror) -1f else 1f),
                         contentScale = ContentScale.Fit
                     )
+                }
+                // ── Sony USB connecting / guidance panel — the cable is in but
+                // the PTP session / live view isn't up yet: show the state +
+                // the PTP layer's rolling diagnostics (handshake phases, etc.).
+                if (sonyUsbMode && sonyUsbState != SonyConnectionState.LIVEVIEW_ACTIVE) {
+                    val usbModelLocal = sonyUsbModel
+                    val usbDiagLocal = sonyUsbDiagnostics
+                    Column(
+                        modifier = Modifier.align(Alignment.Center)
+                            .fillMaxWidth(0.92f)
+                            .background(BG.copy(alpha = 0.88f), RoundedCornerShape(8.dp))
+                            .border(1.dp, GOLD.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = GOLD, strokeWidth = 2.dp)
+                            Text(
+                                when (sonyUsbState) {
+                                    SonyConnectionState.CONNECTING -> "Sony USB — menunggu izin / membuka sesi PTP..."
+                                    SonyConnectionState.ERROR -> "Sony USB — koneksi gagal (lihat diagnosa)"
+                                    else -> "Sony USB — menghubungkan..."
+                                },
+                                style = TextStyle(color = GOLD, fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                        if (usbModelLocal != null) {
+                            Spacer(Modifier.height(3.dp))
+                            Text("Kamera: $usbModelLocal (PC Remote)", style = TextStyle(color = AMBER, fontSize = 8.sp), textAlign = TextAlign.Center)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text("1. Colok kabel USB-C ke kamera & HP (OTG)", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        Text("2. Kamera: USB Connection → PC Remote (PC Control)", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        Text("3. Izinkan akses USB saat diminta", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        if (usbDiagLocal.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(usbDiagLocal.take(220), style = TextStyle(color = CYAN, fontSize = 7.sp), textAlign = TextAlign.Center)
+                        }
+                    }
                 }
                 // Sony WiFi connecting / guidance panel — when the camera isn't
                 // connected yet, show step-by-step instructions + the phone's
@@ -1853,6 +1975,31 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                             }, style = TextStyle(color = if (sonyConnectionState == SonyConnectionState.LIVEVIEW_ACTIVE) GOLD else androidx.compose.ui.graphics.Color(0xFFEF4444), fontSize = 8.sp)
                         )
                     } else { Spacer(Modifier.weight(1f)); Text("Kamera DSLR langsung", style = TextStyle(color = MUTED.copy(alpha = 0.5f), fontSize = 7.sp)) }
+                }
+            }
+            // ── Sony USB (PC mode) toggle — tether the camera with a USB-C
+            // cable (camera set to PC Remote). The audited AlphaBooth recipe:
+            // live view + app shutter + the camera's OWN physical shutter all
+            // over one cable — no WiFi, no manufacturer app. ──
+            Card(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).clickable {
+                    viewModel.toggleSonyUsb()
+                }
+                .border(1.dp, if (sonyUsbMode) GOLD else BORDER, RoundedCornerShape(4.dp)),
+                colors = CardDefaults.cardColors(containerColor = if (sonyUsbMode) CARD else PANEL), shape = RoundedCornerShape(4.dp)) {
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp, horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("🔌", style = TextStyle(color = if (sonyUsbMode) GOLD else MUTED, fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                    Text("Sony USB", style = TextStyle(color = if (sonyUsbMode) GOLD else MUTED, fontSize = 9.sp, fontWeight = FontWeight.Bold))
+                    if (sonyUsbMode) {
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            when (sonyUsbState) {
+                                SonyConnectionState.LIVEVIEW_ACTIVE -> "Aktif ✓"
+                                SonyConnectionState.CONNECTING -> "Izin/sesi..."
+                                SonyConnectionState.ERROR -> "Gagal — cek kabel"
+                                else -> "Menghubungkan..."
+                            }, style = TextStyle(color = if (sonyUsbState == SonyConnectionState.LIVEVIEW_ACTIVE) GOLD else androidx.compose.ui.graphics.Color(0xFFEF4444), fontSize = 8.sp)
+                        )
+                    } else { Spacer(Modifier.weight(1f)); Text("PC mode via kabel USB-C", style = TextStyle(color = MUTED.copy(alpha = 0.5f), fontSize = 7.sp)) }
                 }
             }
             // ── DSLR Hot Folder toggle — import the ACTUAL DSLR photo from the
