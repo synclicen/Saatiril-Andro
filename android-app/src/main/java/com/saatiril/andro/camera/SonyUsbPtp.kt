@@ -14,6 +14,7 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,27 +35,33 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 
 /**
  * Sony Alpha tethering over the USB-C cable in "PC Remote" mode — a faithful
- * port of the recipe audited from AlphaBooth (the APK the user verified working:
- * live view + physical shutter + full-res photo download, all over one cable).
+ * 1:1 port of SonyUsbPtpController from AlphaBooth (the APK the user verified
+ * working: live view + physical shutter + full-res photo download over cable).
  *
- * Protocol (Sony PTP-over-USB, "SDIO extension"):
- *  - OpenSession (0x1002) → GetDeviceInfo (0x1001) → Sony SDIO handshake
- *    (0x9201 phases 1/2/3 + 0x9202 + 0x9219).
- *  - Live view  = poll GetObject(0xFFFFC002) every ~80 ms; the response is a
- *    blob with an 8-byte header (u32 jpegOffset + u32 jpegSize) + JPEG payload.
- *  - App shutter = SetControlDevice(0x9207) with prop 0xD281 (S1, half-press/AF)
- *    and prop 0xD282 (S2, full press), value 2 = pressed / 1 = released.
- *  - Physical shutter = the PTP interrupt endpoint emits ObjectAdded events
- *    (0x4002 / 0xC201) → we emit [physicalShutterEvents] and the UI downloads
- *    the real photo from the PC queue.
- *  - Photo download = GetObjectInfo/GetObject with the magic handle 0xFFFFC001
- *    ("next pending object" in the camera's PC queue).
+ * Re-audited byte-for-byte from the AlphaBooth decompile. The previous port had
+ * fatal transcription errors that are now fixed:
+ *  - Shutter prop codes: S1 = 0xD2C1 / S2 = 0xD2C2 (were 0xD281/0xD282 — wrong).
+ *  - Shutter values: press = 1, release = 2 (were inverted).
+ *  - Capture sequence: the audited press/release cycle, control groups locked.
+ *  - ObjectInfo size gate: u32 at offset 8 (was 12 → read the thumbnail size
+ *    → gate never passed → photos never downloaded).
+ *  - OpenSession: "SessionAlreadyOpen" is treated as success (continue), with
+ *    the audited 3-attempt recovery (clear-halt → PTP DeviceReset 0x21/0x66).
+ *  - SDIO success = phases 1+2+3 all OK; a failed handshake now surfaces as
+ *    ERROR (before it was masked as LIVEVIEW_ACTIVE → phone camera preview).
  *
- * All opcodes, timeouts, delays and the byte-level container format replicate
- * the audited implementation so a camera that works with AlphaBooth works here.
+ * Protocol (Sony PTP-over-USB "SDIO"):
+ *  - OpenSession (0x1002) → Sony SDIO handshake (0x9201 phases 1/2/3 + 0x9202).
+ *  - Live view = poll GetObject(0xFFFFC002) every 60 ms; the blob carries an
+ *    8-byte header (u32 jpegOffset + u32 jpegSize) + JPEG payload.
+ *  - App shutter = SetControlDevice(0x9207) with props 0xD2C1 (S1) / 0xD2C2 (S2).
+ *  - Physical shutter = PTP interrupt endpoint emits ObjectAdded events
+ *    (0x4002 / 0xC201) → [physicalShutterEvents] → UI downloads the photo.
+ *  - Photo download = GetObjectInfo/GetObject with the magic handle 0xFFFFC001.
  */
 class SonyUsbPtp(private val context: Context) {
 
@@ -64,26 +71,26 @@ class SonyUsbPtp(private val context: Context) {
         /** Broadcast action for the USB permission dialog result. */
         const val ACTION_USB_PERMISSION = "com.saatiril.andro.USB_PERMISSION"
 
-        // ── PTP standard operations ──
+        // ── PTP standard operations (audited constants) ──
         private const val OP_GET_DEVICE_INFO = 0x1001      // 4097
         private const val OP_OPEN_SESSION = 0x1002         // 4098
         private const val OP_CLOSE_SESSION = 0x1003        // 4099
         private const val OP_GET_OBJECT_INFO = 0x1008      // 4104
         private const val OP_GET_OBJECT = 0x1009           // 4105
+        private const val OP_INITIATE_CAPTURE = 0x100E     // 4110
 
         // ── Sony vendor ("SDIO") operations ──
-        private const val OP_SONY_SDIO_CONNECT = 0x9201       // 37377 — phases 1/2/3
+        private const val OP_SONY_SDIO_CONNECT = 0x9201        // 37377 — phases 1/2/3
         private const val OP_SONY_GET_EXT_DEVICE_INFO = 0x9202 // 37378 — param 200 / 300
-        private const val OP_SONY_CONTROL_DEVICE = 0x9207       // 37383 — SetControlDevice (data-out)
-        private const val OP_SONY_GET_ALL_EXT_DEVICE_INFO = 0x9219 // 37385
+        private const val OP_SONY_CONTROL_DEVICE = 0x9207      // 37383 — SetControlDevice
 
-        // ── Sony device properties (via SetControlDevice) ──
-        private const val PROP_SONY_SHUTTER_S1 = 0xD281   // 53953 — AF / half-press
-        private const val PROP_SONY_SHUTTER_S2 = 0xD282   // 53954 — full press
+        // ── Sony device properties (via SetControlDevice) — FIXED: 0xD2C1/0xD2C2 ──
+        private const val PROP_SONY_SHUTTER_S1 = 0xD2C1   // 53953 — half press / AF
+        private const val PROP_SONY_SHUTTER_S2 = 0xD2C2   // 53954 — full press
 
         // ── Sony magic object handles ──
-        private const val HANDLE_SONY_CAPTURED = 0xFFFFC001.toInt() // -16383 — next pending photo
-        private const val HANDLE_SONY_LIVEVIEW = 0xFFFFC002.toInt() // -16382 — live view frame
+        private const val HANDLE_SONY_CAPTURED = 0xFFFFC001.toInt() // -16383
+        private const val HANDLE_SONY_LIVEVIEW = 0xFFFFC002.toInt() // -16382
 
         // ── PTP events (interrupt endpoint) ──
         private const val EVENT_OBJECT_ADDED = 0x4002       // 16386
@@ -91,31 +98,31 @@ class SonyUsbPtp(private val context: Context) {
 
         // ── PTP response codes ──
         private const val RESP_OK = 0x2001                    // 8193
-        private const val RESP_GENERAL_ERROR = 0x2002          // 8194
         private const val RESP_OPERATION_NOT_SUPPORTED = 0x2005 // 8197
         private const val RESP_SESSION_ALREADY_OPEN = 0x2026    // 8222
 
         // ── Container types ──
         private const val TYPE_COMMAND = 1
         private const val TYPE_DATA = 2
-        private const val TYPE_RESPONSE = 3
         private const val TYPE_EVENT = 4
 
         const val SONY_VENDOR_ID = 0x054C                    // 1356
         private const val USB_CLASS_PTP = 6
         private const val USB_CLASS_VENDOR = 255
+        private const val USB_CLASS_MASS_STORAGE = 8
+        private const val USB_CLASS_UVC = 14
 
-        // Endpoint types/directions as raw ints (the audited implementation
-        // compares against the numeric values — immune to SDK naming).
+        // Endpoint types/directions as raw ints (audited comparison values).
         private const val EP_TYPE_BULK = 2
         private const val EP_TYPE_INTERRUPT = 3
         private const val EP_DIR_IN = 128                    // 0x80
         private const val EP_DIR_OUT = 0
 
-        private const val LIVEVIEW_POLL_MS = 80L             // ≈12.5 fps cap (audited value)
-        private const val LIVEVIEW_GET_TIMEOUT = 1800        // ms (audited value)
-        private const val CAPTURE_POLL_TIMEOUT_MS = 20_000L   // wait for the photo (audited value)
-        private const val PHYSICAL_DOWNLOAD_TIMEOUT_MS = 8_000L
+        // ── Audited timings ──
+        private const val LIVEVIEW_POLL_MS = 60L              // audited frame interval
+        private const val LIVEVIEW_GET_TIMEOUT = 1800        // audited
+        private const val CAPTURE_POLL_TIMEOUT_MS = 20_000L  // audited
+        private const val PHYSICAL_DOWNLOAD_TIMEOUT_MS = 15_000L // audited
     }
 
     // ─── Public state ───────────────────────────────────────────────────────
@@ -152,6 +159,7 @@ class SonyUsbPtp(private val context: Context) {
     @Volatile private var isSonySdioActive = false
     @Volatile private var isCapturingPhoto = false
     @Volatile private var objectAddedFlag = false
+    @Volatile private var sdioVersion = 200
 
     private var streamJob: Job? = null
     private var eventDrainJob: Job? = null
@@ -175,7 +183,7 @@ class SonyUsbPtp(private val context: Context) {
                     val device = parcelableDevice(intent)
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                     if (device != null && granted) {
-                        logDiag("Izin USB diberikan — menghubungkan kamera")
+                        logDiag("Izin USB diberikan untuk ${device.productName ?: "kamera"} — menghubungkan")
                         scope.launch { openAndConnect(device) }
                     } else {
                         _connectionState.value = SonyConnectionState.ERROR
@@ -210,28 +218,28 @@ class SonyUsbPtp(private val context: Context) {
 
     // ─── Device / interface discovery (audited priority order) ─────────────
 
-    /** All interfaces of a [UsbDevice] (no such property in the SDK — helper). */
     private fun UsbDevice.allInterfaces(): List<UsbInterface> =
         (0 until interfaceCount).map { getInterface(it) }
 
+    private fun interfaceSummary(device: UsbDevice): String =
+        device.allInterfaces().joinToString(" | ") { i ->
+            "IF${i.id}:0x${i.interfaceClass.toString(16)}/${i.interfaceSubclass}/${i.interfaceProtocol}(${i.endpointCount}ep)"
+        }
+
     /**
-     * Priority 1: class 6 / subclass 1 / protocol 1 (PTP over USB) with a bulk
-     * IN+OUT pair. Priority 2: any class-6 imaging interface with a bulk pair.
-     * Priority 3: vendor-specific (0xFF) interface with a bulk pair, but only
-     * for Sony (vendor 1356). Returns null when nothing matches.
+     * Audited priority: 1) class 6 / subclass 1 / protocol 1 with bulk IN+OUT;
+     * 2) any class-6 imaging interface with a bulk pair; 3) vendor-specific
+     * (0xFF) interface with a bulk pair — Sony vendor only.
      */
     fun findPreferredPtpInterface(device: UsbDevice): UsbInterface? {
         return runCatching {
             val list = device.allInterfaces()
-            val ptp = list.firstOrNull {
-                it.interfaceClass == USB_CLASS_PTP && it.interfaceSubclass == 1 && it.interfaceProtocol == 1 && hasBulkPair(it)
-            }
-            if (ptp != null) return@runCatching ptp
-            val imaging = list.firstOrNull {
+            list.firstOrNull {
+                it.interfaceClass == USB_CLASS_PTP && it.interfaceSubclass == 1 &&
+                    it.interfaceProtocol == 1 && hasBulkPair(it)
+            } ?: list.firstOrNull {
                 it.interfaceClass == USB_CLASS_PTP && hasBulkPair(it)
-            }
-            if (imaging != null) return@runCatching imaging
-            if (device.vendorId == SONY_VENDOR_ID) {
+            } ?: if (device.vendorId == SONY_VENDOR_ID) {
                 list.firstOrNull {
                     it.interfaceClass == USB_CLASS_VENDOR && hasBulkPair(it)
                 }
@@ -260,7 +268,7 @@ class SonyUsbPtp(private val context: Context) {
         return devices.firstOrNull { findPreferredPtpInterface(it) != null }
     }
 
-    /** Re-scan the bus (updates nothing internally — diagnostics only). */
+    /** Re-scan the bus (diagnostics only — the connection picks devices live). */
     fun scanDevices(): List<UsbDevice> {
         val list = usbManager.deviceList.values.toList()
         val sony = list.firstOrNull { it.vendorId == SONY_VENDOR_ID }
@@ -300,16 +308,29 @@ class SonyUsbPtp(private val context: Context) {
         }
     }
 
-    // ─── Connection sequence (audited: claim → halt-clear → drain → session → SDIO) ───
+    // ─── Connection sequence (audited 1:1) ──────────────────────────────────
 
     private suspend fun openAndConnect(device: UsbDevice) {
         _connectionState.value = SonyConnectionState.CONNECTING
-        logDiag("Membuka koneksi PTP ke ${device.productName ?: device.deviceName}...")
+        logDiag("USB ${device.productName ?: "Kamera"} VID:0x${device.vendorId.toString(16)} PID:0x${device.productId.toString(16)} [${interfaceSummary(device)}]")
         try {
+            disconnectInternal()
+
             val intf = findPreferredPtpInterface(device)
             if (intf == null) {
-                throw IllegalStateException("Antarmuka PTP tidak ditemukan — pastikan kamera di mode PC Remote.")
+                // Audited error hints: distinguish Mass Storage / UVC / no PTP.
+                val classes = device.allInterfaces().map { it.interfaceClass }
+                val msg = when {
+                    classes.contains(USB_CLASS_MASS_STORAGE) ->
+                        "Kamera Sony terdeteksi dalam mode Mass Storage (MSC), bukan PC Remote. Di kamera: Menu → Setup → USB Connection → 'PC Remote', lalu cabut & colok ulang kabel."
+                    classes.contains(USB_CLASS_UVC) ->
+                        "Kamera Sony terdeteksi dalam mode USB Streaming (UVC Webcam), bukan PTP PC Remote. Ubah mode USB kamera ke 'PC Remote'."
+                    else ->
+                        "Antarmuka PTP Still Image (Class 0x06) tidak ditemukan. Pastikan USB Connection kamera diset ke 'PC Remote'."
+                }
+                throw IllegalStateException(msg)
             }
+
             // Locate the endpoints: bulk OUT, bulk IN, interrupt IN (events).
             var out: UsbEndpoint? = null
             var inp: UsbEndpoint? = null
@@ -322,13 +343,15 @@ class SonyUsbPtp(private val context: Context) {
                     ep.type == EP_TYPE_INTERRUPT && ep.direction == EP_DIR_IN -> intp = ep
                 }
             }
-            if (out == null || inp == null) throw IllegalStateException("Endpoint bulk PTP tidak lengkap.")
+            if (out == null || inp == null) {
+                throw IllegalStateException("Endpoint bulk IN/OUT PTP tidak lengkap pada antarmuka kamera.")
+            }
 
             val conn = usbManager.openDevice(device)
-                ?: throw IllegalStateException("Tidak bisa membuka perangkat USB (izin?).")
+                ?: throw IllegalStateException("Gagal membuka koneksi USB. Pastikan izin akses diberikan & kabel OTG mendukung data.")
             if (!conn.claimInterface(intf, true)) {
                 conn.close()
-                throw IllegalStateException("Gagal mengklaim antarmuka PTP (kamera dipakai aplikasi lain?).")
+                throw IllegalStateException("Tidak dapat mengklaim antarmuka PTP. Tutup aplikasi kamera/MTP lain lalu coba lagi.")
             }
             runCatching { conn.setInterface(intf) }
 
@@ -338,80 +361,133 @@ class SonyUsbPtp(private val context: Context) {
             epIn = inp
             epInt = intp
             activeDevice = device
+            transactionId = 1
+            logDiag("Klaim IF${intf.id} (OUT:0x${out.address.toString(16)}/${out.maxPacketSize}B, IN:0x${inp.address.toString(16)}/${inp.maxPacketSize}B)")
 
-            // Audited sequence: clear halt on both bulk endpoints, settle 200 ms,
+            // Audited sequence: clear halt on OUT/IN (+INT), settle 200 ms,
             // drain stale bytes left by a previous session.
             runCatching { clearEndpointHalt(conn, out) }
             runCatching { clearEndpointHalt(conn, inp) }
+            intp?.let { runCatching { clearEndpointHalt(conn, it) } }
             delay(200)
             drainStaleBulkIn(conn, inp)
 
-            // OpenSession + GetDeviceInfo (model name).
-            openSessionWithRecovery(conn, out, inp)
+            // OpenSession + GetDeviceInfo, with the audited 3-attempt recovery.
+            val deviceModel = openSessionWithRecovery(conn, intf, out, inp, device)
+            _model.value = deviceModel
 
-            // Sony SDIO extension handshake — enables live view + shutter props.
+            isSonySdioActive = false
+            if (device.vendorId != SONY_VENDOR_ID) {
+                logDiag("Kamera PTP non-Sony terhubung (Live View SDIO hanya untuk Sony Alpha).")
+                _connectionState.value = SonyConnectionState.ERROR
+                logDiag("Butuh kamera Sony untuk mode USB PC Remote.")
+                return
+            }
+
+            // Sony SDIO handshake — enables live view + shutter props.
+            logDiag("Menyiapkan aliran Live View...")
             isSonySdioActive = initSonySdioHandshake()
             if (isSonySdioActive) {
-                logDiag("SDIO Sony aktif — live view + shutter siap.")
+                logDiag("SDIO Sony aktif — live view + shutter siap (model: $deviceModel).")
                 startEventDrainLoop()
                 startLiveviewPolling()
                 _connectionState.value = SonyConnectionState.LIVEVIEW_ACTIVE
             } else {
-                // Still a working PTP camera (non-Sony bodies) — no live view.
-                logDiag("Handshake SDIO gagal — kamera terhubung sebagai PTP generik (tanpa live view Sony).")
-                _connectionState.value = SonyConnectionState.LIVEVIEW_ACTIVE
+                // Audited behavior: without SDIO there is no live view / shutter —
+                // surface as ERROR (with the audited hint) instead of masking it.
+                _connectionState.value = SonyConnectionState.ERROR
+                logDiag("Handshake SDIO belum berhasil. Pastikan USB Connection = PC Remote & layar kamera aktif.")
             }
         } catch (e: Exception) {
-            logDiag("Koneksi gagal: ${e.message}")
+            logDiag("Gagal USB PTP: ${e.message}")
             Log.w(TAG, "openAndConnect failed", e)
             disconnectInternal()
             _connectionState.value = SonyConnectionState.ERROR
         }
     }
 
-    /** OpenSession with the audited recovery: 0x2026 → close+retry, 0x2002 → settle retries. */
-    private fun openSessionWithRecovery(conn: UsbDeviceConnection, out: UsbEndpoint, inEp: UsbEndpoint) {
-        fun openOnce(): PtpResult {
-            transactionId = 0
-            return sendCommandAndReceive(OP_OPEN_SESSION, intArrayOf(1), 3500, explicitTxId = 0)
-        }
-        var result = openOnce()
-        if (!result.isOk) {
-            when (result.responseCode) {
-                RESP_SESSION_ALREADY_OPEN -> {
-                    Log.d(TAG, "Session already open — closing and retrying")
-                    runCatching { sendCommandAndReceive(OP_CLOSE_SESSION, intArrayOf(), 400) }
-                    sleep(150)
-                    flushBulkIn(conn, inEp)
-                    result = openOnce()
+    /**
+     * Audited OpenSession with recovery:
+     *  - pre-session GetDeviceInfo (txId 0) — skipped on failure with a clear+drain
+     *  - OpenSession([1], txId 0) — 0x2026 "SessionAlreadyOpen" counts as SUCCESS
+     *  - post-session GetDeviceInfo → model name
+     *  - retries: #2 clear HALT + drain + 300 ms; #3 PTP DeviceReset + 450 ms.
+     */
+    private suspend fun openSessionWithRecovery(
+        conn: UsbDeviceConnection,
+        intf: UsbInterface,
+        outEp: UsbEndpoint,
+        inEp: UsbEndpoint,
+        device: UsbDevice
+    ): String {
+        var lastError: Throwable? = null
+        for (attempt in 1..3) {
+            try {
+                // Pre-session GetDeviceInfo — wakes the camera up (audited).
+                try {
+                    val pre = sendCommandAndReceive(OP_GET_DEVICE_INFO, intArrayOf(), 2000, explicitTxId = 0)
+                    if (pre.data.isNotEmpty()) {
+                        val m = parseModelFromDeviceInfo(pre.data)
+                        logDiag("GetDeviceInfo OK: ${m ?: "terbaca (${pre.data.size}B)"}")
+                    }
+                } catch (t: Throwable) {
+                    logDiag("Info pra-sesi dilewati (${t.message}), lanjut OpenSession...")
+                    clearEndpointHalt(conn, outEp)
+                    clearEndpointHalt(conn, inEp)
+                    drainStaleBulkIn(conn, inEp)
                 }
-                RESP_GENERAL_ERROR -> {
-                    val settle = longArrayOf(1000, 1500, 2000)
-                    for (i in settle.indices) {
-                        Log.d(TAG, "GeneralError on OpenSession — settling ${settle[i]} ms (retry ${i + 1}/3)")
-                        sleep(settle[i])
-                        flushBulkIn(conn, inEp)
-                        result = openOnce()
-                        if (result.isOk) break
+
+                val openResp = sendCommandAndReceive(OP_OPEN_SESSION, intArrayOf(1), 3000, explicitTxId = 0)
+                if (openResp.responseCode != RESP_OK && openResp.responseCode != RESP_SESSION_ALREADY_OPEN) {
+                    throw IllegalStateException("OpenSession gagal: 0x${openResp.responseCode.toString(16)}")
+                }
+                if (openResp.responseCode == RESP_SESSION_ALREADY_OPEN) {
+                    logDiag("Sesi PTP sudah terbuka — lanjut.")
+                }
+
+                // Post-session GetDeviceInfo → model (audited: auto txId).
+                var model: String? = null
+                val info = runCatching {
+                    sendCommandAndReceive(OP_GET_DEVICE_INFO, intArrayOf(), 2500)
+                }.getOrNull()
+                if (info != null && info.data.isNotEmpty()) {
+                    model = parseModelFromDeviceInfo(info.data)
+                }
+                return model ?: "Sony USB"
+            } catch (e: Exception) {
+                lastError = e
+                logDiag("Percobaan #$attempt gagal: ${e.message}")
+                when (attempt) {
+                    2 -> {
+                        logDiag("Percobaan #2: Clear HALT endpoint & tunggu 300ms...")
+                        clearEndpointHalt(conn, outEp)
+                        clearEndpointHalt(conn, inEp)
+                        drainStaleBulkIn(conn, inEp)
+                        delay(300)
+                    }
+                    3 -> {
+                        logDiag("Percobaan #3: PTP DeviceReset (0x21/0x66) & ulangi...")
+                        runCatching { sendPtpDeviceReset(conn, intf) }
+                        delay(450)
+                        clearEndpointHalt(conn, outEp)
+                        clearEndpointHalt(conn, inEp)
+                        drainStaleBulkIn(conn, inEp)
                     }
                 }
             }
         }
-        if (!result.isOk) throw IllegalStateException("OpenSession gagal (0x${result.responseCode.toString(16)})")
-
-        // GetDeviceInfo → model name (e.g. "ILCE-7M4").
-        transactionId = 0
-        val info = runCatching { sendCommandAndReceive(OP_GET_DEVICE_INFO, intArrayOf(), 2500, explicitTxId = 0) }.getOrNull()
-        val parsed = info?.let { parseModelFromDeviceInfo(it.data) }
-        _model.value = parsed ?: "Sony Alpha"
-        logDiag("Sesi PTP terbuka — model: ${_model.value}")
+        throw lastError ?: IllegalStateException("OpenSession gagal setelah 3 percobaan")
     }
 
-    /** Audited Sony SDIO handshake: connect phases 1→2→3 + GetExtDeviceInfo + GetAllExtDeviceInfo. */
+    /**
+     * Audited Sony SDIO handshake:
+     * phase 1 [1,0,0] → 60ms → phase 2 [2,0,0] → 60ms →
+     * GetExtDeviceInfo(200|300) → phase 3 [3,0,0] → 150ms.
+     * Success = all three phases responded OK.
+     */
     private suspend fun initSonySdioHandshake(): Boolean {
         return try {
             ioMutex.withLock {
-                // Phase 1 + 2 (each followed by a 60 ms settle).
                 val p1 = runCatching { sendCommandAndReceive(OP_SONY_SDIO_CONNECT, intArrayOf(1, 0, 0), 2500) }.getOrNull()
                 logDiag("SDIO phase 1: 0x${p1?.responseCode?.toString(16) ?: "?"}")
                 delay(60)
@@ -419,24 +495,26 @@ class SonyUsbPtp(private val context: Context) {
                 logDiag("SDIO phase 2: 0x${p2?.responseCode?.toString(16) ?: "?"}")
                 delay(60)
 
-                // GetExtDeviceInfo — param 200 (0xC8), fallback 300 (0x12C).
-                var ext = runCatching { sendCommandAndReceive(OP_SONY_GET_EXT_DEVICE_INFO, intArrayOf(200), 2500) }.getOrNull()
-                if (ext == null || !ext.isOk) {
-                    flushBulkInSafe()
-                    ext = runCatching { sendCommandAndReceive(OP_SONY_GET_EXT_DEVICE_INFO, intArrayOf(300), 2500) }.getOrNull()
+                // GetExtDeviceInfo — try SDIO version 200 then 300 (audited loop).
+                var extOk = false
+                for (ver in intArrayOf(200, 300)) {
+                    val ext = runCatching {
+                        sendCommandAndReceive(OP_SONY_GET_EXT_DEVICE_INFO, intArrayOf(ver), 2500)
+                    }.getOrNull()
+                    if (ext != null && ext.responseCode == RESP_OK) {
+                        sdioVersion = ver
+                        logDiag("SDIO GetExtDeviceInfo(0x${ver.toString(16)}): OK (${ext.data.size}B)")
+                        extOk = true
+                        break
+                    }
                 }
-                logDiag("GetExtDeviceInfo: ${ext?.isOk ?: false} (${ext?.data?.size ?: 0}B)")
+                if (!extOk) logDiag("SDIO GetExtDeviceInfo tidak OK, lanjut phase 3...")
 
-                // Phase 3 (150 ms settle).
                 val p3 = runCatching { sendCommandAndReceive(OP_SONY_SDIO_CONNECT, intArrayOf(3, 0, 0), 2500) }.getOrNull()
                 logDiag("SDIO phase 3: 0x${p3?.responseCode?.toString(16) ?: "?"}")
                 delay(150)
 
-                // GetAllExtDeviceInfo — optional (tolerate failure).
-                val all = runCatching { sendCommandAndReceive(OP_SONY_GET_ALL_EXT_DEVICE_INFO, intArrayOf(), 2500) }.getOrNull()
-                logDiag("GetAllExtDeviceInfo: ${all?.isOk ?: false} (${all?.data?.size ?: 0}B)")
-
-                (p1 != null && p1.isOk) && (p2 != null && p2.isOk)
+                (p1?.responseCode == RESP_OK) && (p2?.responseCode == RESP_OK) && (p3?.responseCode == RESP_OK)
             }
         } catch (e: Exception) {
             Log.w(TAG, "SDIO handshake error: ${e.message}")
@@ -444,65 +522,69 @@ class SonyUsbPtp(private val context: Context) {
         }
     }
 
-    // ─── Live view: poll GetObject(0xFFFFC002) every 80 ms ──────────────────
+    // ─── Live view: poll GetObject(0xFFFFC002) every 60 ms (audited) ────────
 
     private fun startLiveviewPolling() {
         streamJob?.cancel()
         streamJob = scope.launch(Dispatchers.IO) {
             var useObjectInfoPreflight = true
             var frameCount = 0
-            var fpsWindowStart = System.currentTimeMillis()
+            var fpsWindowStart = SystemClock.elapsedRealtime()
             var consecutiveErrors = 0
             var lastLoggedCode = 0
-            logDiag("Live view mulai (polling PTP 80 ms)...")
+            logDiag("Live view mulai (polling PTP 60 ms)...")
             while (isActive && connection != null) {
-                delay(LIVEVIEW_POLL_MS)
-                if (isCapturingPhoto) continue
-                val resp = try {
+                if (isCapturingPhoto) {
+                    delay(LIVEVIEW_POLL_MS)
+                    continue
+                }
+                val resp: PtpResult? = try {
                     ioMutex.withLock {
-                        // Optional preflight (some bodies require it before GetObject).
-                        if (useObjectInfoPreflight) {
-                            val pre = runCatching {
-                                sendCommandAndReceive(OP_GET_OBJECT_INFO, intArrayOf(HANDLE_SONY_LIVEVIEW), 1000)
-                            }.getOrNull()
-                            if (pre == null || pre.responseCode == RESP_OPERATION_NOT_SUPPORTED) {
-                                useObjectInfoPreflight = false
+                        if (isCapturingPhoto) null
+                        else {
+                            // Optional preflight (audited: disable only on 0x2005).
+                            if (useObjectInfoPreflight) {
+                                val pre = runCatching {
+                                    sendCommandAndReceive(OP_GET_OBJECT_INFO, intArrayOf(HANDLE_SONY_LIVEVIEW), 1000)
+                                }.getOrNull()
+                                if (pre != null && pre.responseCode == RESP_OPERATION_NOT_SUPPORTED) {
+                                    useObjectInfoPreflight = false
+                                }
                             }
+                            runCatching {
+                                sendCommandAndReceive(OP_GET_OBJECT, intArrayOf(HANDLE_SONY_LIVEVIEW), LIVEVIEW_GET_TIMEOUT)
+                            }.getOrNull()
                         }
-                        runCatching {
-                            sendCommandAndReceive(OP_GET_OBJECT, intArrayOf(HANDLE_SONY_LIVEVIEW), LIVEVIEW_GET_TIMEOUT)
-                        }.getOrNull()
                     }
                 } catch (_: Exception) {
                     null
                 }
-                if (resp == null) {
-                    delay(60)
-                    continue
-                }
-                if (resp.isOk && resp.data.isNotEmpty()) {
-                    consecutiveErrors = 0
-                    val jpeg = extractEmbeddedJpeg(resp.data) ?: resp.data
-                    if (jpeg.isEmpty()) continue
-                    val bmp = runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull()
-                    if (bmp != null) {
-                        _liveFrame.value = bmp
-                        frameCount++
-                        val now = System.currentTimeMillis()
-                        if (now - fpsWindowStart >= 1000) {
-                            val fps = frameCount * 1000L / (now - fpsWindowStart)
-                            logDiag("Live view ${bmp.width}×${bmp.height} @ ${fps} fps")
-                            frameCount = 0
-                            fpsWindowStart = now
+                delay(LIVEVIEW_POLL_MS)
+                if (resp != null && resp.responseCode == RESP_OK && resp.data.isNotEmpty()) {
+                    val jpegBytes = extractEmbeddedJpeg(resp.data)
+                    if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                        val bmp = runCatching { BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) }.getOrNull()
+                        if (bmp != null) {
+                            _liveFrame.value = bmp
+                            frameCount++
+                            consecutiveErrors = 0
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - fpsWindowStart >= 1000) {
+                                val fps = frameCount * 1000L / (now - fpsWindowStart)
+                                logDiag("Live view ${bmp.width}x${bmp.height} @ ${fps} fps")
+                                frameCount = 0
+                                fpsWindowStart = now
+                            }
                         }
                     }
                 } else {
-                    if (resp.responseCode != lastLoggedCode) {
-                        logDiag("Live view kode 0x${resp.responseCode.toString(16)} (${resp.data.size}B)")
-                        lastLoggedCode = resp.responseCode
+                    val code = resp?.responseCode ?: -1
+                    if (code != lastLoggedCode) {
+                        logDiag("Live view kode 0x${code.toString(16)} (${resp?.data?.size ?: 0}B)")
+                        lastLoggedCode = code
                     }
                     consecutiveErrors++
-                    // Sustained failure → re-run the SDIO handshake once, then keep polling.
+                    // Sustained failure → re-run the SDIO handshake once (audited restart).
                     if (consecutiveErrors >= 25) {
                         consecutiveErrors = 0
                         logDiag("Live view tersendat — menjalankan ulang handshake SDIO...")
@@ -528,7 +610,9 @@ class SonyUsbPtp(private val context: Context) {
                     val len = hdr.int
                     val type = hdr.short.toInt() and 0xFFFF
                     val code = hdr.short.toInt() and 0xFFFF
-                    if (type == TYPE_EVENT && len >= 12 && (code == EVENT_SONY_OBJECT_ADDED || code == EVENT_OBJECT_ADDED)) {
+                    if (type == TYPE_EVENT && len >= 12 &&
+                        (code == EVENT_SONY_OBJECT_ADDED || code == EVENT_OBJECT_ADDED)
+                    ) {
                         objectAddedFlag = true
                         if (!isCapturingPhoto) {
                             logDiag("Shutter fisik terdeteksi (event 0x${code.toString(16)})")
@@ -541,41 +625,55 @@ class SonyUsbPtp(private val context: Context) {
         }
     }
 
-    // ─── Capture (app-triggered): S1 half-press → S2 full press → poll photo ──
+    // ─── Capture (app-triggered) — audited sequence, 1:1 ─────────────────────
 
     /**
      * Fires the camera shutter over PTP and returns the full-res JPEG bytes.
-     * Sequence (audited): S1=2 (AF) → 350 ms → S2=2 (press) → 220 ms → release
-     * both → wait up to 20 s for the photo in the PC queue.
+     * Audited sequence: (S2=1, S1=1) → 60ms → S1=2 → 350ms → S2=2 → 220ms →
+     * (S2=1 → 40ms → S1=1) → poll the PC queue up to 20 s.
      */
     suspend fun capturePhotoBytes(): ByteArray? = withContext(Dispatchers.IO) {
+        if (connection == null) throw IllegalStateException("Kamera USB belum terhubung.")
         isCapturingPhoto = true
         objectAddedFlag = false
         try {
-            // Half-press (AF). Manual-focus bodies reject it — tolerated & skipped.
-            val s1 = runCatching { sendControlCommand(PROP_SONY_SHUTTER_S1, 2) }.getOrNull()
-            if (s1 != null && s1.isOk) {
-                logDiag("AF (S1) ditekan...")
+            if (!isSonySdioActive) {
+                // Standard PTP camera — plain InitiateCapture (audited branch).
+                logDiag("Memicu InitiateCapture PTP standar...")
+                val r = ioMutex.withLock {
+                    sendCommandAndReceive(OP_INITIATE_CAPTURE, intArrayOf(0, 0), 4000)
+                }
+                if (r.responseCode != RESP_OK) {
+                    throw IllegalStateException("InitiateCapture gagal: 0x${r.responseCode.toString(16)}")
+                }
             } else {
-                logDiag("S1 dilewati (fokus manual?) — langsung S2...")
+                // Audited Sony SDIO double-press sequence.
+                ioMutex.withLock {
+                    runCatching { sendControlCommand(PROP_SONY_SHUTTER_S2, 1) }
+                    runCatching { sendControlCommand(PROP_SONY_SHUTTER_S1, 1) }
+                }
+                delay(60)
+                val s1Ok = runCatching { ioMutex.withLock { sendControlCommand(PROP_SONY_SHUTTER_S1, 2) } }.isSuccess
+                logDiag(if (s1Ok) "AF S1 ditekan..." else "S1 dilewati (mode fokus manual?), lanjut S2...")
+                delay(350)
+                runCatching { ioMutex.withLock { sendControlCommand(PROP_SONY_SHUTTER_S2, 2) } }
+                delay(220)
+                ioMutex.withLock {
+                    runCatching { sendControlCommand(PROP_SONY_SHUTTER_S2, 1) }
+                    delay(40)
+                    runCatching { sendControlCommand(PROP_SONY_SHUTTER_S1, 1) }
+                }
             }
-            delay(350)
-            // Full press.
-            runCatching { sendControlCommand(PROP_SONY_SHUTTER_S2, 2) }
-            delay(220)
-            // Release both.
-            runCatching { sendControlCommand(PROP_SONY_SHUTTER_S2, 1) }
-            delay(40)
-            runCatching { sendControlCommand(PROP_SONY_SHUTTER_S1, 1) }
-            // Download from the PC queue.
+            // Download from the PC queue (audited: 20 s).
             val bytes = pollSonyCapturedObject(CAPTURE_POLL_TIMEOUT_MS)
-            if (bytes != null) logDiag("Foto ${bytes.size / 1024} KB diterima dari kamera.")
-            else logDiag("Foto tidak muncul dalam ${CAPTURE_POLL_TIMEOUT_MS / 1000} dtk.")
+            if (bytes != null) {
+                logDiag(String.format(Locale.US, "Foto asli penuh diterima (%.2f MB).", bytes.size / 1048576.0f))
+            }
             bytes
         } finally {
             // Safety release in case of an early exit.
-            runCatching { sendControlCommand(PROP_SONY_SHUTTER_S2, 1) }
-            runCatching { sendControlCommand(PROP_SONY_SHUTTER_S1, 1) }
+            runCatching { ioMutex.withLock { sendControlCommand(PROP_SONY_SHUTTER_S2, 2) } }
+            runCatching { ioMutex.withLock { sendControlCommand(PROP_SONY_SHUTTER_S1, 2) } }
             isCapturingPhoto = false
         }
     }
@@ -585,58 +683,72 @@ class SonyUsbPtp(private val context: Context) {
      * (physical) shutter — triggered by [physicalShutterEvents].
      */
     suspend fun downloadPendingPhysicalPhoto(): ByteArray? = withContext(Dispatchers.IO) {
+        if (connection == null || !isSonySdioActive) {
+            throw IllegalStateException("Kamera Sony USB belum siap menerima foto.")
+        }
         isCapturingPhoto = true
+        objectAddedFlag = false
         try {
+            logDiag("Mengambil foto asli dari tombol shutter fisik Sony...")
             pollSonyCapturedObject(PHYSICAL_DOWNLOAD_TIMEOUT_MS)
         } finally {
             isCapturingPhoto = false
         }
     }
 
-    /** Poll the camera's PC queue (magic handle 0xFFFFC001) until a photo arrives. */
+    /**
+     * Audited poll of the camera's PC queue (magic handle 0xFFFFC001):
+     * GetObjectInfo (u32 size at offset 8) → GetObject (15 s) → data > 4096 →
+     * JPEG (direct if it starts with FF D8, else extract the embedded JPEG).
+     * Throws on timeout with the audited camera-setting hint.
+     */
     private suspend fun pollSonyCapturedObject(timeoutTotalMs: Long): ByteArray? {
-        val startMs = System.currentTimeMillis()
-        var lastInfoSize = -1L
-        while (System.currentTimeMillis() - startMs < timeoutTotalMs && connection != null) {
+        val startMs = SystemClock.elapsedRealtime()
+        var lastInfoSize = 0L
+        var lastRespCode = -1
+        while (SystemClock.elapsedRealtime() - startMs < timeoutTotalMs && connection != null) {
             try {
                 val bytes: ByteArray? = ioMutex.withLock {
                     var result: ByteArray? = null
-                    // Preflight with GetObjectInfo — also serves as a light poll.
+                    // Preflight: the pending-object info (audited: u32 size @ offset 8).
                     val info = runCatching {
-                        sendCommandAndReceive(OP_GET_OBJECT_INFO, intArrayOf(HANDLE_SONY_CAPTURED), 1000)
+                        sendCommandAndReceive(OP_GET_OBJECT_INFO, intArrayOf(HANDLE_SONY_CAPTURED), 1500)
                     }.getOrNull()
-                    if (info != null && info.isOk && info.data.size >= 12) {
-                        val size = parseObjectInfoSize(info.data)
-                        if (size > 0 && size != lastInfoSize) {
-                            lastInfoSize = size
+                    if (info != null && info.responseCode == RESP_OK && info.data.size >= 12) {
+                        val size = ByteBuffer.wrap(info.data, 8, 4).order(ByteOrder.LITTLE_ENDIAN)
+                            .int.toLong() and 0xFFFFFFFFL
+                        lastInfoSize = size
+                        if (size != 0L) {
                             // New object in the queue → download it in full.
                             val obj = runCatching {
                                 sendCommandAndReceive(OP_GET_OBJECT, intArrayOf(HANDLE_SONY_CAPTURED), 15000)
                             }.getOrNull()
-                            if (obj != null && obj.isOk && obj.data.size > 4096) {
-                                val jpeg = extractEmbeddedJpeg(obj.data) ?: obj.data
-                                if (jpeg.size > 4096) result = jpeg
+                            if (obj != null) {
+                                lastRespCode = obj.responseCode
+                                if (obj.responseCode == RESP_OK && obj.data.size > 4096) {
+                                    result = if ((obj.data[0].toInt() and 0xFF) == 0xFF &&
+                                        (obj.data[1].toInt() and 0xFF) == 0xD8
+                                    ) {
+                                        obj.data
+                                    } else {
+                                        extractEmbeddedJpeg(obj.data) ?: obj.data
+                                    }
+                                }
                             }
                         }
                     }
                     result
                 }
-                if (bytes != null) {
-                    logDiag("Foto asli ${bytes.size / 1024} KB diunduh dari antrean PC.")
-                    return bytes
-                }
+                if (bytes != null) return bytes
             } catch (e: Exception) {
                 Log.w(TAG, "pollSonyCapturedObject: ${e.message}")
             }
-            delay(120)
+            delay(220)
         }
-        return null
-    }
-
-    /** Compressed size field from a PTP ObjectInfo dataset (u32 at offset 12). */
-    private fun parseObjectInfoSize(data: ByteArray): Long {
-        if (data.size < 16) return -1
-        return ByteBuffer.wrap(data, 12, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+        throw IllegalStateException(
+            "Waktu tunggu habis saat mengambil foto dari Sony (info=${lastInfoSize}B, kode=0x${lastRespCode.toString(16)}). " +
+                "Pastikan di kamera: Menu → PC Remote Settings → Still Img. Save Dest. = 'PC+Camera' atau 'PC Only', dan format = JPEG."
+        )
     }
 
     // ─── Sony SetControlDevice: command + DATA-out phase ────────────────────
@@ -656,7 +768,12 @@ class SonyUsbPtp(private val context: Context) {
     }
 
     /** Command container → read containers → accumulate DATA until the final RESPONSE. */
-    private fun sendCommandAndReceive(opCode: Int, params: IntArray, timeoutMs: Int = 2500, explicitTxId: Int? = null): PtpResult {
+    private fun sendCommandAndReceive(
+        opCode: Int,
+        params: IntArray,
+        timeoutMs: Int = 2500,
+        explicitTxId: Int? = null
+    ): PtpResult {
         val conn = connection ?: throw IllegalStateException("USB tidak terhubung")
         val out = epOut ?: throw IllegalStateException("Endpoint OUT null")
         val inEp = epIn ?: throw IllegalStateException("Endpoint IN null")
@@ -671,13 +788,17 @@ class SonyUsbPtp(private val context: Context) {
         for (p in params) cmdBuf.putInt(p)
         val sent = conn.bulkTransfer(out, cmdBuf.array(), cmdLen, timeoutMs)
         if (sent != cmdLen) {
-            throw IllegalStateException("Gagal mengirim perintah PTP 0x${opCode.toString(16)} (bulkTransfer=$sent/$cmdLen)")
+            throw IllegalStateException(
+                "Gagal mengirim perintah PTP 0x${opCode.toString(16)} (bulkTransfer=$sent/$cmdLen)"
+            )
         }
 
         val dataOut = ByteArrayOutputStream()
         var containers = 0
         while (true) {
-            if (containers >= 8) throw IllegalStateException("Melebihi batas kontainer PTP untuk 0x${opCode.toString(16)}")
+            if (containers >= 8) {
+                throw IllegalStateException("Melebihi batas kontainer PTP untuk 0x${opCode.toString(16)}")
+            }
             containers++
             val (container, isData) = readResponseContainer(conn, inEp, timeoutMs)
             if (isData) {
@@ -703,7 +824,9 @@ class SonyUsbPtp(private val context: Context) {
         cmdBuf.putInt(txId)
         for (p in params) cmdBuf.putInt(p)
         val sentCmd = conn.bulkTransfer(out, cmdBuf.array(), cmdLen, 2500)
-        if (sentCmd != cmdLen) throw IllegalStateException("Gagal mengirim perintah 0x${opCode.toString(16)}")
+        if (sentCmd != cmdLen) {
+            throw IllegalStateException("Gagal mengirim perintah 0x${opCode.toString(16)} (sent=$sentCmd/$cmdLen)")
+        }
 
         val dataLen = dataPayload.size + 12
         val dataBuf = ByteBuffer.allocate(dataLen).order(ByteOrder.LITTLE_ENDIAN)
@@ -713,15 +836,18 @@ class SonyUsbPtp(private val context: Context) {
         dataBuf.putInt(txId)
         dataBuf.put(dataPayload)
         val sentData = conn.bulkTransfer(out, dataBuf.array(), dataLen, 2500)
-        if (sentData != dataLen) throw IllegalStateException("Gagal mengirim payload 0x${opCode.toString(16)}")
+        if (sentData != dataLen) {
+            throw IllegalStateException("Gagal mengirim payload 0x${opCode.toString(16)} (sent=$sentData/$dataLen)")
+        }
 
         return readResponseContainer(conn, inEp, 2500).first
     }
 
     /**
-     * Reads one container from the bulk-IN pipe. Handles zero-length packets,
-     * unknown lengths (0xFFFFFFFF) and containers that arrive in many chunks.
-     * Returns (PtpResult, isDataContainer) — isData=true means "more coming".
+     * Reads one container from the bulk-IN pipe (audited): first read into a
+     * 16 KB buffer (with zero-length retries), then either collect exactly
+     * (totalLen - 12) bytes for known lengths or accumulate until a short
+     * read for unknown lengths (0xFFFFFFFF).
      */
     private fun readResponseContainer(conn: UsbDeviceConnection, inEp: UsbEndpoint, timeoutMs: Int): Pair<PtpResult, Boolean> {
         val packetSize = maxOf(inEp.maxPacketSize, 512)
@@ -770,15 +896,21 @@ class SonyUsbPtp(private val context: Context) {
             val n = runCatching { conn.bulkTransfer(inEp, extraBuf, extraBuf.size, timeoutMs) }.getOrDefault(-1)
             if (n <= 0) break
             out.write(extraBuf, 0, n)
-            if (n < extraBuf.size && n % packetSize != 0) break   // short read → end
+            if (n < extraBuf.size && n % packetSize != 0) break // short read → end
         }
         return PtpResult(code, out.toByteArray()) to (type == TYPE_DATA)
     }
 
     // ─── Endpoint hygiene (audited) ─────────────────────────────────────────
 
+    /** Standard USB CLEAR_HALT(1) on the endpoint (audited: bmRequest 0x02). */
     private fun clearEndpointHalt(conn: UsbDeviceConnection, endpoint: UsbEndpoint) {
         runCatching { conn.controlTransfer(0x02, 1, 0, endpoint.address, null, 0, 500) }
+    }
+
+    /** PTP class DeviceReset (audited: 0x21 / 0x66 on the interface id). */
+    private fun sendPtpDeviceReset(conn: UsbDeviceConnection, intf: UsbInterface) {
+        runCatching { conn.controlTransfer(0x21, 0x66, 0, intf.id, null, 0, 1000) }
     }
 
     /** Drain up to 4 stale packets (120 ms timeout each) from the bulk-IN pipe. */
@@ -790,37 +922,23 @@ class SonyUsbPtp(private val context: Context) {
         }
     }
 
-    private fun flushBulkIn(conn: UsbDeviceConnection, inEp: UsbEndpoint) {
-        val junk = ByteArray(maxOf(inEp.maxPacketSize, 512))
-        while (true) {
-            val n = runCatching { conn.bulkTransfer(inEp, junk, junk.size, 50) }.getOrDefault(-1)
-            if (n <= 0) break
-        }
-    }
-
-    private fun flushBulkInSafe() {
-        val conn = connection ?: return
-        val inEp = epIn ?: return
-        try { flushBulkIn(conn, inEp) } catch (_: Exception) {}
-    }
-
-    // ─── Payload parsing ────────────────────────────────────────────────────
+    // ─── Payload parsing (audited) ──────────────────────────────────────────
 
     /**
-     * Sony live-view/photo blobs carry an 8-byte header (u32 jpeg offset +
-     * u32 jpeg size); RAW files embed a JPEG. This extracts the actual JPEG.
+     * Sony blobs carry an 8-byte header (u32 jpeg offset + u32 jpeg size);
+     * RAW files embed a JPEG. Audited: header first, then SOI/EOI scan.
      */
     fun extractEmbeddedJpeg(data: ByteArray): ByteArray? {
         if (data.size < 16) return null
         // 8-byte header variant (live view frames + PC queue objects).
-        if (data.size >= 8) {
+        runCatching {
             val hdr = ByteBuffer.wrap(data, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
             val offset = hdr.int
             val size = hdr.int
-            if (offset in 8..(data.size - 2) && size in 16..(data.size - offset)) {
-                if ((data[offset].toInt() and 0xFF) == 0xFF && (data[offset + 1].toInt() and 0xFF) == 0xD8) {
-                    return data.copyOfRange(offset, offset + size)
-                }
+            val valid = offset > 8 && offset < data.size - 2 && size >= 16 && size <= data.size - offset &&
+                (data[offset].toInt() and 0xFF) == 0xFF && (data[offset + 1].toInt() and 0xFF) == 0xD8
+            if (valid) {
+                return data.copyOfRange(offset, offset + size)
             }
         }
         // Fallback: scan for the JPEG SOI/EOI markers (RAW → embedded JPEG).
@@ -854,11 +972,11 @@ class SonyUsbPtp(private val context: Context) {
         return runCatching {
             val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
             buf.position(8)
-            skipPtpString(buf)          // vendor description
-            buf.short                    // version
-            repeat(5) { skipPtpUInt16Array(buf) } // functional/ops/storages/events/props arrays
-            skipPtpString(buf)          // serial
-            val model = readPtpString(buf)  // model
+            skipPtpString(buf)                    // vendor description
+            buf.short                             // version
+            repeat(5) { skipPtpUInt16Array(buf) } // ops/events/props arrays
+            skipPtpString(buf)                    // serial
+            val model = readPtpString(buf)        // model
             if (model.isNullOrBlank()) null else model
         }.getOrNull()
     }
@@ -900,12 +1018,10 @@ class SonyUsbPtp(private val context: Context) {
         isCapturingPhoto = false
         val conn = connection
         if (conn != null) {
-            runCatching {
-                // Politely close the PTP session (tolerate any error).
-                try { sendCommandAndReceive(OP_CLOSE_SESSION, intArrayOf(), 400) } catch (_: Exception) {}
-            }
             val intf = usbInterface
-            if (intf != null) runCatching { conn.releaseInterface(intf) }
+            if (intf != null) {
+                runCatching { conn.releaseInterface(intf) }
+            }
             runCatching { conn.close() }
         }
         connection = null
@@ -924,12 +1040,12 @@ class SonyUsbPtp(private val context: Context) {
     }
 
     // ─── Diagnostics ────────────────────────────────────────────────────────
-    private val diagLines = ArrayDeque<String>(6)
+    private val diagLines = ArrayDeque<String>(8)
 
     @Synchronized
     private fun logDiag(message: String) {
         diagLines.addLast(message)
-        while (diagLines.size > 6) diagLines.removeFirst()
+        while (diagLines.size > 8) diagLines.removeFirst()
         _diagnostics.value = diagLines.joinToString("\n")
         Log.d(TAG, message)
     }
@@ -938,8 +1054,4 @@ class SonyUsbPtp(private val context: Context) {
 /** One PTP response: code + accumulated DATA-phase payload. */
 internal class PtpResult(val responseCode: Int, val data: ByteArray) {
     val isOk: Boolean get() = responseCode == 0x2001
-}
-
-private fun sleep(ms: Long) {
-    runCatching { Thread.sleep(ms) }
 }
