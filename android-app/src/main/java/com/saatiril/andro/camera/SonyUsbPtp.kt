@@ -268,6 +268,14 @@ class SonyUsbPtp(private val context: Context) {
         return devices.firstOrNull { findPreferredPtpInterface(it) != null }
     }
 
+    /** True iff a Sony/PTP camera is attached AND its USB permission is
+     *  already granted (used for the silent startup auto-connect — AlphaBooth
+     *  behavior when the cable was plugged before the app started). */
+    fun hasGrantedCamera(): Boolean {
+        val device = findBestCameraDevice() ?: return false
+        return usbManager.hasPermission(device)
+    }
+
     /** Re-scan the bus (diagnostics only — the connection picks devices live). */
     fun scanDevices(): List<UsbDevice> {
         val list = usbManager.deviceList.values.toList()

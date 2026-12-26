@@ -93,6 +93,22 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             Screen.LICENSE
         }
+
+        // AlphaBooth behavior: if a Sony/PTP camera is ALREADY attached when
+        // the app starts (cable was plugged before launch / phone rebooted)
+        // and its USB permission was already granted, connect immediately —
+        // the operator sees live view without touching anything.
+        // NOTE: posted via Handler (NOT viewModelScope.launch — that dispatches
+        // on Main.immediate and would run DURING construction, before the
+        // sonyUsbPtp property below is initialized).
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching {
+                if (sonyUsbPtp.hasGrantedCamera()) {
+                    Log.i(TAG, "Sony USB: camera already attached at startup — auto-connecting")
+                    autoConnectSonyUsb()
+                }
+            }
+        }
     }
 
     // ─── Camera managers (3-camera support: USB UVC + back + front) ───
@@ -189,6 +205,45 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
             Log.i(TAG, "Sony USB (PC mode): OFF")
             viewModelScope.launch { sonyUsbPtp.disconnect() }
         }
+    }
+
+    /** AlphaBooth 1:1 (audited: MainActivity.handleUsbIntent → refreshUsb() +
+     *  connectUsb(null)): AUTO-activate the Sony USB tether the moment the
+     *  USB-C cable is plugged in. No toggle press needed — the manifest's
+     *  UsbAttachActivity routes the attach event to MainActivity, which
+     *  calls this. Live view + physical shutter become active instantly
+     *  ("langsung aktif ketika USB di colok", exactly like AlphaBooth).
+     *
+     *  If the plugged device is NOT a camera (flash drive / hub / etc.), this
+     *  silently ignores it — other USB workflows (UVC capture card) are not
+     *  hijacked. */
+    fun autoConnectSonyUsb() {
+        if (_sonyUsbMode.value) {
+            // Already ON — the cable was probably re-seated; re-request so the
+            // PTP layer reconnects if the previous session dropped.
+            Log.i(TAG, "Sony USB (PC mode): already ON — ensuring connection")
+            sonyUsbPtp.requestConnect(null)
+            return
+        }
+        val device = sonyUsbPtp.findBestCameraDevice()
+        if (device == null) {
+            Log.i(TAG, "autoConnectSonyUsb: no Sony/PTP camera on the USB bus — ignoring")
+            return
+        }
+        // One transport at a time — stop the WiFi auto-connect first.
+        _sonyWifiMode.value = false
+        sonyCameraRemote.stopAutoConnect()
+        _sonyUsbMode.value = true
+        Log.i(TAG, "Sony USB (PC mode): AUTO-ON — cable plugged in, connecting to " +
+            "${device.productName ?: device.deviceName}")
+        sonyUsbPtp.requestConnect(device)
+    }
+
+    /** AlphaBooth 1:1 refreshUsb(): rescan the USB bus on an attach event —
+     *  updates both the Sony PTP diagnostics and the UVC camera list. */
+    fun refreshUsbDevices() {
+        sonyUsbPtp.scanDevices()
+        refreshAvailableCameras()
     }
 
     /** Toggle DSLR Hot Folder (MediaStore import) mode. */

@@ -8,6 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -116,6 +117,11 @@ class MainActivity : ComponentActivity() {
 
         viewModel = ViewModelProvider(this)[AdminViewModel::class.java]
 
+        // AlphaBooth 1:1: when the app is cold-started by plugging in the
+        // USB cable (UsbAttachActivity forwarded the attach intent here),
+        // auto-connect the Sony camera immediately.
+        handleUsbIntent(intent)
+
         // Ask for notification permission (Android 13+) so the foreground
         // service notification can show.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -127,6 +133,30 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             SaatirilAppRoot(viewModel)
+        }
+    }
+
+    /**
+     * AlphaBooth 1:1 (audited from the APK decompile):
+     *   onNewIntent → handleUsbIntent → refreshUsb() + connectUsb(null)
+     *
+     * When the USB cable is plugged while the app is running, the manifest's
+     * UsbAttachActivity forwards the attach event here (launchMode=singleTask
+     * → onNewIntent). We rescan the USB bus and AUTO-CONNECT the Sony camera —
+     * no toggle press needed: live view + physical shutter become active the
+     * instant the cable is plugged in ("langsung aktif ketika USB di colok").
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleUsbIntent(intent)
+    }
+
+    /** USB cable plugged in → rescan + auto-connect the Sony camera. */
+    private fun handleUsbIntent(intent: Intent?) {
+        if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+            Log.i(TAG, "USB device attached — auto-connecting Sony camera (AlphaBooth behavior)")
+            viewModel.refreshUsbDevices()
+            viewModel.autoConnectSonyUsb()
         }
     }
 

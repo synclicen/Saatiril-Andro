@@ -76,8 +76,24 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
 
-            <!-- Handle USB device attachment (UVC capture card) -->
+        <!-- ═══════════════════════════════════════════════════════════ -->
+        <!-- AlphaBooth 1:1: USB attach router activity.                  -->
+        <!--                                                               -->
+        <!-- When the Sony camera's USB-C cable is plugged in, Android    -->
+        <!-- starts this activity — it forwards the attach event to        -->
+        <!-- MainActivity, which AUTO-CONNECTS the camera instantly        -->
+        <!-- (live view + physical shutter active with no user action —    -->
+        <!-- "langsung aktif ketika USB di colok", exactly AlphaBooth).    -->
+        <!-- First-ever plug shows the USB permission dialog once.         -->
+        <!-- ═══════════════════════════════════════════════════════════ -->
+        <activity
+            android:name=".UsbAttachActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay">
             <intent-filter>
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
             </intent-filter>

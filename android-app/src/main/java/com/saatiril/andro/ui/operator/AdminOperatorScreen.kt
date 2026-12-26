@@ -360,8 +360,11 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                     // ── Sony USB (PC mode): capture the ACTUAL photo over the
                     // USB-C cable — PTP half-press (AF) + full press, then the
                     // full-res JPEG is pulled from the camera's PC queue.
-                    // Same 24 MP output as the WiFi path, no WiFi needed. ──
-                    if (sonyUsbMode && sonyUsbState == SonyConnectionState.LIVEVIEW_ACTIVE) {
+                    // Same 24 MP output as the WiFi path, no WiFi needed.
+                    // Dispatch on sonyUsbMode ALONE: if the cable isn't live
+                    // yet this path reports a clear error instead of silently
+                    // capturing the phone camera. ──
+                    if (sonyUsbMode) {
                         try {
                             val bytes = viewModel.sonyUsbPtp.capturePhotoBytes()
                             val sonyBitmap = if (bytes != null) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
@@ -1198,7 +1201,13 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                     .clip(RoundedCornerShape(4.dp))
                     .background(Color.Black)
             ) {
-                AndroidView(
+                // ── AlphaBooth behavior: while the Sony USB tether is ON the
+                // phone-camera preview must NOT be visible — the operator sees
+                // ONLY the Sony live view (or the connecting panel below). This
+                // removes the "live masih kamera HP" confusion where the phone
+                // preview kept showing underneath while the Sony frames had
+                // not started yet. ──
+                if (!sonyUsbMode) AndroidView(
                     factory = { textureView },
                     modifier = Modifier
                         .fillMaxSize()
@@ -1999,7 +2008,7 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                                 else -> "Menghubungkan..."
                             }, style = TextStyle(color = if (sonyUsbState == SonyConnectionState.LIVEVIEW_ACTIVE) GOLD else androidx.compose.ui.graphics.Color(0xFFEF4444), fontSize = 8.sp)
                         )
-                    } else { Spacer(Modifier.weight(1f)); Text("PC mode via kabel USB-C", style = TextStyle(color = MUTED.copy(alpha = 0.5f), fontSize = 7.sp)) }
+                    } else { Spacer(Modifier.weight(1f)); Text("Auto-ON saat kabel dicolok", style = TextStyle(color = MUTED.copy(alpha = 0.5f), fontSize = 7.sp)) }
                 }
             }
             // ── DSLR Hot Folder toggle — import the ACTUAL DSLR photo from the
