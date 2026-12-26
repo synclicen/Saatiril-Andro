@@ -31,8 +31,11 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.lang.System.currentTimeMillis
 import java.net.DatagramPacket
@@ -50,49 +53,81 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * ═════════════════════════════════════════════════════════════════════════
- * SonyCameraRemote — Sony camera remote client (BOTH generations)
+ * SonyCameraRemote — Sony camera remote client (AUDITED from AlphaBooth)
  * ═════════════════════════════════════════════════════════════════════════
  *
- * Two Sony generations, both supported:
+ * The connect sequence, endpoints and liveview parsing below were ported
+ * from AlphaBooth.apk — decompiled and verified working with the user's
+ * camera (Sony A7 IV over the camera's DIRECT WiFi):
  *
- *  OLD (A7 III era and earlier — "Smart Remote Embedded"):
- *    - Camera AP: DIRECT-xxxx, camera at 10.0.0.1
- *    - JSON-RPC over HTTP: http://10.0.0.1:10000/sony/camera
- *    - startRecMode → startLiveview (HTTP stream) → actTakePicture
+ *   1. NEW-GEN CAMERAS (A7 IV etc.) serve the CLASSIC JSON-RPC Remote API
+ *      at   http://192.168.122.1:8080/sony/camera   ← the proven endpoint
+ *      (NOT 10.0.0.1:10000, and NOT a WebSocket — both were wrong guesses).
+ *      We probe 192.168.122.1:8080 FIRST.
  *
- *  NEW (A7 IV / A7R V / A1 era — "Creators' App" protocol):
- *    - Camera AP: DIRECT-xxxx, camera at 192.168.122.1
- *    - WebSocket JSON protocol on port 10010 (probed + attempted here)
- *    - Discovered via SSDP (M-SEARCH) + candidate host probing
+ *   2. Connection sequence (AlphaBooth "connect"):
+ *        startRecMode            — tolerate any failure (may already be on)
+ *        setPostviewImageSize("Original") — tolerate failure; this makes
+ *            actTakePicture return the FULL-RESOLUTION photo URL (not the
+ *            2 MP postview) → real 24 MP output for the photobooth.
+ *        startLiveview → HTTP GET stream URL.
  *
- * CRITICAL ANDROID DETAIL — WiFi networks "without internet":
- *   Android routes sockets through MOBILE DATA when the WiFi has no
- *   internet (the camera's WiFi never does). We bind ALL camera traffic
- *   to the WiFi transport via ConnectivityManager.requestNetwork so the
- *   requests actually reach the camera.
+ *   3. Liveview framing — REAL Sony format (AlphaBooth "parseSonyLiveviewLoop"):
+ *        common header: FF <type> <2B size> <4B seq>  (types 0x01/0x02/0x11)
+ *        payload header (128 B): 24 35 68 79 ("$5hy") start code,
+ *            3-byte JPEG size, 1-byte padding size
+ *        JPEG data, then padding. A raw-MJPEG fallback parser covers
+ *        cameras that stream plain JPEG boundaries (FFD8…FFD9).
+ *
+ *   4. Shutter = actTakePicture → result[0][0] postview URL → HTTP GET
+ *      download. The camera's physical shutter fires during capture.
+ *
+ *   5. WiFi network pinning is kept (camera WiFi has no internet, Android
+ *      may otherwise route via mobile data).
+ *
+ * The WebSocket port 10010 path is retained only as a LAST-resort fallback.
  */
 class SonyCameraRemote(
     private val context: Context? = null,
-    private var cameraHost: String = DEFAULT_HOST,
-    private val cameraPort: Int = DEFAULT_PORT,
+    private var cameraHost: String = SMART_HOST,
+    private var cameraPort: Int = SMART_PORT,
 ) {
     companion object {
         private const val TAG = "SonyCameraRemote"
 
-        /** OLD-generation cameras sit here on their DIRECT WiFi. */
+        /** NEW-generation cameras (A7 IV+) sit here on their DIRECT WiFi — PROVEN endpoint. */
+        const val SMART_HOST = "192.168.122.1"
+        const val SMART_PORT = 8080
+
+        /** OLD-generation cameras ("Smart Remote Embedded") sit here. */
         const val DEFAULT_HOST = "10.0.0.1"
-        /** NEW-generation cameras (A7 IV+, Creators' App era) sit here. */
-        const val NEWGEN_HOST = "192.168.122.1"
         const val DEFAULT_PORT = 10000
-        /** New-generation WebSocket service port. */
+
+        /** New-generation WebSocket service port (fallback only). */
+        const val NEWGEN_HOST = "192.168.122.1"
         const val SOUP_PORT = 10010
 
-        private val PROBE_HOSTS = listOf(DEFAULT_HOST, NEWGEN_HOST)
+        /** Probe order — the AlphaBooth-proven endpoint first. */
+        private val PROBE_ENDPOINTS = listOf(
+            SMART_HOST to SMART_PORT,     // 192.168.122.1:8080  ← works with A7 IV
+            DEFAULT_HOST to DEFAULT_PORT, // 10.0.0.1:10000      ← old generation
+            SMART_HOST to DEFAULT_PORT,   // cross combos, just in case
+            DEFAULT_HOST to SMART_PORT,
+        )
         private val SOUP_PATHS = listOf("/", "/socket")
 
-        // Sony live view frame header is 8 bytes: marker + type + 2-byte size + 4-byte seq/time
-        private const val LV_HEADER_SIZE = 8
-        private const val LV_START_BYTE: Byte = 0xFF.toByte()
+        /** Sony liveview payload header start code bytes: 0x24 0x35 0x68 0x79 ("$5hy"). */
+        private const val LV_START_CODE_0 = 0x24
+        private const val LV_START_CODE_1 = 0x35
+        private const val LV_START_CODE_2 = 0x68
+        private const val LV_START_CODE_3 = 0x79
+        private const val LV_PAYLOAD_HEADER_SIZE = 128
+        private const val LV_COMMON_REST_SIZE = 6
+
+        /** Max plausible JPEG payload inside one liveview packet (AlphaBooth bound). */
+        private const val LV_MAX_JPEG = 8 * 1024 * 1024
+        /** Max buffered frame in the raw-MJPEG fallback parser. */
+        private const val MJPEG_MAX_FRAME = 6 * 1024 * 1024
 
         /** Auto-reconnect cadence while the camera is unreachable. */
         private const val AUTO_RETRY_MS = 4000L
@@ -116,11 +151,11 @@ class SonyCameraRemote(
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
-    /** The phone's current WiFi IP — 192.168.x = router, 10.0.x / 192.168.122.x = camera. */
+    /** The phone's current WiFi IP — 192.168.0.x = router, 10.0.x / 192.168.122.x = camera. */
     private val _phoneIp = MutableStateFlow<String?>(null)
     val phoneIp: StateFlow<String?> = _phoneIp.asStateFlow()
 
-    /** Live network probe results, e.g. "192.168.122.1:10010 ✓ 10.0.0.1 ✗" — shown in the UI. */
+    /** Live network probe results, e.g. "192.168.122.1:8080 API✓ 10.0.0.1:10000 ✗" — shown in the UI. */
     private val _diagnostics = MutableStateFlow("")
     val diagnostics: StateFlow<String> = _diagnostics.asStateFlow()
 
@@ -132,8 +167,8 @@ class SonyCameraRemote(
     private var liveviewStreamUrl: String? = null
 
     // ─── WiFi network binding (camera WiFi has no internet) ───────────────
-    // Without this, Android routes our HTTP requests through MOBILE DATA and
-    // the camera (10.0.0.1 / 192.168.122.1) is never reachable.
+    // Without this, Android may route our HTTP requests through MOBILE DATA
+    // and the camera (10.0.0.1 / 192.168.122.1) is never reachable.
     @Volatile private var boundNetwork: Network? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -192,22 +227,26 @@ class SonyCameraRemote(
     /**
      * Start the auto-reconnect loop. While ON:
      *  1. Bind traffic to WiFi (see bindWifiNetwork)
-     *  2. Probe 10.0.0.1 / 192.168.122.1 on ports 10000 (old API) + 10010 (new WS)
-     *  3. SSDP discovery every 15 s for cameras joined to the router LAN
-     *  4. Old API found → JSON-RPC connect; new-gen found → WebSocket connect
+     *  2. Probe the endpoints in AlphaBooth-proven order:
+     *     192.168.122.1:8080 first, then 10.0.0.1:10000, cross combos,
+     *     SSDP, subnet scan (ports 8080/10000/10010)
+     *  3. JSON-RPC API found → full connect; only if nothing answers,
+     *     the WebSocket (10010) path is tried as a last resort
      */
     fun startAutoConnect() {
         if (autoConnectJob?.isActive == true) return
         bindWifiNetwork()
         autoConnectJob = scope.launch {
-            Log.i(TAG, "auto-connect: watching for Sony camera (old API + new-gen WS)")
+            Log.i(TAG, "auto-connect: watching for Sony camera (8080/10000 JSON-RPC + WS fallback)")
             while (isActive) {
                 _phoneIp.value = readPhoneIp()
                 val live = _connectionState.value == SonyConnectionState.LIVEVIEW_ACTIVE
                 if (!live) {
-                    val oldHost = resolveCameraHost()
-                    if (oldHost != null) {
-                        if (oldHost != cameraHost) cameraHost = oldHost
+                    val endpoint = resolveCameraEndpoint()
+                    if (endpoint != null) {
+                        if (endpoint.host != cameraHost) cameraHost = endpoint.host
+                        if (endpoint.port != cameraPort) cameraPort = endpoint.port
+                        Log.i(TAG, "auto-connect: camera API at $cameraHost:$cameraPort")
                         if (!connect()) delay(AUTO_RETRY_MS)
                     } else {
                         val ng = _newGenHost.value
@@ -232,7 +271,7 @@ class SonyCameraRemote(
         scope.launch { disconnect() }
     }
 
-    // ─── JSON-RPC (old-generation API) ───────────────────────────────────
+    // ─── JSON-RPC (classic Sony Remote API — 192.168.122.1:8080 / 10.0.0.1:10000) ───
 
     private suspend fun rpcCall(method: String, params: JSONArray = JSONArray(), target: String = "camera"): JSONObject {
         val id = requestId.getAndIncrement()
@@ -247,8 +286,8 @@ class SonyCameraRemote(
         return withContext(Dispatchers.IO) {
             val conn = openHttp(URL(url)).apply {
                 requestMethod = "POST"
-                connectTimeout = 5000
-                readTimeout = 10000
+                connectTimeout = 4000   // AlphaBooth: connect 4 s
+                readTimeout = 12000      // AlphaBooth: read 12 s
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
             }
@@ -271,20 +310,33 @@ class SonyCameraRemote(
         }
     }
 
-    // ─── Connection lifecycle (old API) ───────────────────────────────────
+    // ─── Connection lifecycle (AlphaBooth sequence) ────────────────────────
 
     suspend fun connect(): Boolean {
         return try {
             _connectionState.value = SonyConnectionState.CONNECTING
             _lastError.value = null
-            Log.i(TAG, "connect(old): $cameraHost:$cameraPort")
+            Log.i(TAG, "connect: $cameraHost:$cameraPort")
 
+            // 1. startRecMode — tolerate ANY failure (camera may already be in rec mode;
+            //    AlphaBooth wraps this in runCatching and proceeds regardless).
             try {
                 rpcCall("startRecMode")
-            } catch (e: SonyApiException) {
-                Log.w(TAG, "startRecMode returned ${e.code} (may already be in rec mode): ${e.message}")
+            } catch (e: Exception) {
+                Log.w(TAG, "startRecMode tolerated: ${e.message}")
             }
 
+            // 2. FULL-RESOLUTION photos: actTakePicture's postview URL follows this
+            //    setting ("Original" = the actual sensor output, e.g. 24 MP).
+            //    Tolerated — cameras without this API simply keep their default.
+            try {
+                rpcCall("setPostviewImageSize", JSONArray().put("Original"))
+                Log.i(TAG, "connect: postview size = Original (full-resolution photos)")
+            } catch (e: Exception) {
+                Log.w(TAG, "setPostviewImageSize tolerated: ${e.message}")
+            }
+
+            // 3. startLiveview → stream URL
             val result = rpcCall("startLiveview")
             liveviewStreamUrl = rewriteHost(result.getJSONArray("result").getString(0))
             Log.i(TAG, "connect: live view URL = $liveviewStreamUrl")
@@ -316,46 +368,33 @@ class SonyCameraRemote(
         _connectionState.value = SonyConnectionState.DISCONNECTED
     }
 
-    // ─── Live view HTTP stream (old API) ───────────────────────────────────
+    // ─── Live view HTTP stream (REAL Sony framing — AlphaBooth port) ──────
 
     private fun startLiveviewStream() {
         val streamUrl = liveviewStreamUrl ?: return
-        liveviewJob = scope.launch {
+        liveviewJob = scope.launch(Dispatchers.IO) {
             var conn: HttpURLConnection? = null
             try {
                 conn = openHttp(URL(streamUrl)).apply {
                     connectTimeout = 5000
-                    readTimeout = 0 // no timeout for streaming
+                    readTimeout = 0 // stream forever
                 }
-                val input = DataInputStream(conn.inputStream)
+                val input = DataInputStream(BufferedInputStream(conn.inputStream, 32768))
                 Log.i(TAG, "Live view stream connected, reading frames...")
 
-                while (isActive) {
-                    val header = ByteArray(LV_HEADER_SIZE)
-                    input.readFully(header)
-
-                    if (header[0] != LV_START_BYTE) {
-                        Log.w(TAG, "Live view: missed start byte, re-syncing...")
-                        var found = false
-                        for (i in 1 until header.size) {
-                            if (header[i] == LV_START_BYTE) { found = true; break }
-                        }
-                        if (!found) continue
-                    }
-
-                    val payloadSize = ((header[2].toInt() and 0xFF) shl 8) or (header[3].toInt() and 0xFF)
-                    if (payloadSize <= 0 || payloadSize > 10 * 1024 * 1024) {
-                        Log.w(TAG, "Live view: implausible payload size $payloadSize, skipping")
-                        continue
-                    }
-
-                    val jpegData = ByteArray(payloadSize)
-                    input.readFully(jpegData)
-
-                    val bitmap = BitmapFactory.decodeByteArray(jpegData, 0, jpegData.size)
-                    if (bitmap != null) {
-                        _liveviewFrame.value = bitmap
-                    }
+                // Sniff the first 2 bytes: 0xFF 0x01/0x02/0x11 = Sony liveview
+                // framing; anything else = raw MJPEG (JPEG SOI/EOI boundaries).
+                val first = input.read()
+                val second = input.read()
+                if (first < 0 || second < 0) {
+                    Log.w(TAG, "Live view: empty stream")
+                    return@launch
+                }
+                val isSonyFrame = first == 0xFF && (second == 0x01 || second == 0x02 || second == 0x11)
+                if (isSonyFrame) {
+                    parseSonyLiveviewLoop(first, second, input) { isActive }
+                } else {
+                    parseMjpegLoop(first, second, input) { isActive }
                 }
             } catch (e: IOException) {
                 if (isActive) {
@@ -371,36 +410,149 @@ class SonyCameraRemote(
         }
     }
 
+    /**
+     * Sony liveview framing (AlphaBooth "parseSonyLiveviewLoop"):
+     *   common header : FF <type> <2B size> <4B seq>
+     *   commonRest    : 6 bytes
+     *   payloadHeader : 128 bytes — starts 24 35 68 79, JPEG size @ [4..6], padding @ [7]
+     *   JPEG data     : jpegSize bytes
+     *   padding       : paddingSize bytes
+     * Only payload type 0x01 carries the JPEG live view frames.
+     */
+    private fun parseSonyLiveviewLoop(
+        initialFirst: Int,
+        initialSecond: Int,
+        dis: DataInputStream,
+        isAlive: () -> Boolean,
+    ) {
+        var first = initialFirst
+        var second = initialSecond
+        val payloadHeader = ByteArray(LV_PAYLOAD_HEADER_SIZE)
+        val commonRest = ByteArray(LV_COMMON_REST_SIZE)
+
+        while (isAlive()) {
+            if (first != 0xFF) {
+                // Re-sync: hunt for the next 0xFF start byte
+                first = dis.read()
+                if (first >= 0) second = dis.read()
+                if (first < 0 || second < 0) break
+            } else {
+                val payloadType = second
+                try {
+                    dis.readFully(commonRest)
+                    dis.readFully(payloadHeader)
+                } catch (_: IOException) {
+                    break
+                }
+
+                val isValidStartCode =
+                    (payloadHeader[0].toInt() and 0xFF) == LV_START_CODE_0 &&
+                        (payloadHeader[1].toInt() and 0xFF) == LV_START_CODE_1 &&
+                        (payloadHeader[2].toInt() and 0xFF) == LV_START_CODE_2 &&
+                        (payloadHeader[3].toInt() and 0xFF) == LV_START_CODE_3
+                val jpegSize = ((payloadHeader[4].toInt() and 0xFF) shl 16) or
+                    ((payloadHeader[5].toInt() and 0xFF) shl 8) or
+                    (payloadHeader[6].toInt() and 0xFF)
+                val paddingSize = payloadHeader[7].toInt() and 0xFF
+
+                if (isValidStartCode && jpegSize in 1..LV_MAX_JPEG) {
+                    try {
+                        val jpeg = ByteArray(jpegSize)
+                        dis.readFully(jpeg)
+                        skipFully(dis, paddingSize)
+                        if (payloadType == 0x01) {
+                            val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                            if (bitmap != null) _liveviewFrame.value = bitmap
+                        }
+                    } catch (_: IOException) {
+                        break
+                    }
+                }
+                // Next packet
+                first = dis.read()
+                if (first >= 0) second = dis.read()
+                if (first < 0 || second < 0) break
+            }
+        }
+    }
+
+    /** Raw MJPEG fallback: scan JPEG SOI (FFD8) → EOI (FFD9) boundaries (AlphaBooth "parseMjpegLoop"). */
+    private fun parseMjpegLoop(firstByte: Int, secondByte: Int, input: InputStream, isAlive: () -> Boolean) {
+        val buffer = ByteArrayOutputStream(64 * 1024)
+        var prev = firstByte and 0xFF
+        var curr = secondByte and 0xFF
+        var inFrame = prev == 0xFF && curr == 0xD8
+        if (inFrame) {
+            buffer.write(firstByte)
+            buffer.write(secondByte)
+        }
+        while (isAlive()) {
+            val next = input.read()
+            if (next < 0) break
+            if (!inFrame) {
+                if (prev == 0xFF && next == 0xD8) {
+                    buffer.reset()
+                    buffer.write(0xFF)
+                    buffer.write(0xD8)
+                    inFrame = true
+                }
+            } else {
+                buffer.write(next)
+                if (prev == 0xFF && next == 0xD9) {
+                    val bytes = buffer.toByteArray()
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bmp != null) _liveviewFrame.value = bmp
+                    inFrame = false
+                } else if (buffer.size() > MJPEG_MAX_FRAME) {
+                    buffer.reset()
+                    inFrame = false
+                }
+            }
+            prev = next
+        }
+    }
+
+    /** Skip exactly [n] bytes, tolerating short skips (DataInputStream has no skipFully). */
+    private fun skipFully(dis: DataInputStream, n: Int) {
+        var remaining = n.toLong()
+        while (remaining > 0) {
+            val skipped = dis.skip(remaining)
+            if (skipped <= 0) {
+                val peek = dis.read()
+                if (peek < 0) break
+                remaining -= 1
+            } else {
+                remaining -= skipped
+            }
+        }
+    }
+
     // ─── Network discovery + diagnostics ──────────────────────────────────
 
     /**
-     * Find the camera on the CURRENT network:
-     *  1. Probe 10.0.0.1 / 192.168.122.1 (both camera generations) on ports
-     *     10000 (old JSON-RPC) + 10010 (new-gen WebSocket)
-     *  2. SSDP M-SEARCH every 15 s → fetch device descriptions → probe hosts
-     *  3. Full /24 subnet scan every 30 s (cooldown) as a last resort
-     * Updates [diagnostics] + [_newGenHost] for the UI. Returns the old-API
-     * host (verified JSON-RPC), or null (new-gen or nothing).
+     * Find the camera's JSON-RPC endpoint on the CURRENT network:
+     *  1. Direct probes in priority order — 192.168.122.1:8080 (AlphaBooth,
+     *     new-gen) then 10.0.0.1:10000 (old-gen) then cross combos
+     *  2. SSDP M-SEARCH every 15 s → description URLs → probe hosts
+     *  3. Full /24 subnet scan every 30 s (cooldown) — ports 8080/10000/10010
+     * Updates [diagnostics] + [_newGenHost] for the UI. Returns the verified
+     * endpoint, or null (nothing classic found → caller may try WebSocket).
      */
-    private suspend fun resolveCameraHost(): String? = withContext(Dispatchers.IO) {
-        var oldHost: String? = null
+    private suspend fun resolveCameraEndpoint(): Pair<String, Int>? = withContext(Dispatchers.IO) {
+        var found: Pair<String, Int>? = null
         val newGenHosts = LinkedHashSet<String>()
         val notes = StringBuilder()
 
-        val candidates = (listOf(cameraHost) + PROBE_HOSTS).distinct()
-        for (h in candidates) {
-            val tcpOld = probePort(h, DEFAULT_PORT, 400)
-            if (tcpOld) {
-                if (verifySonyApi(h, DEFAULT_PORT)) {
-                    oldHost = h
-                    notes.append("$h:10000 API✓ ")
+        for ((h, p) in PROBE_ENDPOINTS) {
+            if (probePort(h, p, 400)) {
+                if (verifySonyApi(h, p)) {
+                    if (found == null) found = h to p
+                    notes.append("$h:$p API✓ ")
                 } else {
-                    notes.append("$h:10000 ✓(API✗) ")
+                    notes.append("$h:$p open(API✗) ")
                 }
-            }
-            if (probePort(h, SOUP_PORT, 400)) {
-                newGenHosts.add(h)
-                notes.append("$h:10010 ✓ ")
+            } else {
+                notes.append("$h:$p ✗ ")
             }
         }
 
@@ -420,7 +572,8 @@ class SonyCameraRemote(
                     }
                     for ((dh, dp) in seen) {
                         when {
-                            dp == DEFAULT_PORT && oldHost == null && verifySonyApi(dh, DEFAULT_PORT) -> oldHost = dh
+                            found == null && dp in listOf(SMART_PORT, DEFAULT_PORT) && verifySonyApi(dh, dp) ->
+                                found = dh to dp
                             dp == SOUP_PORT -> newGenHosts.add(dh)
                         }
                     }
@@ -429,17 +582,17 @@ class SonyCameraRemote(
         }
 
         // Last resort: full subnet scan (camera on router LAN, SSDP blocked)
-        if (oldHost == null && newGenHosts.isEmpty() && currentTimeMillis() - lastScanMs > 30_000) {
+        if (found == null && currentTimeMillis() - lastScanMs > 30_000) {
             lastScanMs = currentTimeMillis()
             for (s in localSubnets()) {
-                val found = scanSubnet(s, newGenHosts) ?: continue
-                if (oldHost == null) oldHost = found
+                val scanned = scanSubnet(s, newGenHosts) ?: continue
+                if (found == null) found = scanned
             }
         }
 
         _newGenHost.value = newGenHosts.firstOrNull { it == NEWGEN_HOST } ?: newGenHosts.firstOrNull()
         _diagnostics.value = notes.toString().trim().ifEmpty { "-" }
-        oldHost
+        found
     }
 
     /** TCP-connect probe — true if the port is open (routes via bound WiFi). */
@@ -457,7 +610,7 @@ class SonyCameraRemote(
         }
     }
 
-    /** Verify the host speaks the OLD Sony JSON-RPC Camera Remote API. */
+    /** Verify the host speaks the Sony JSON-RPC Camera Remote API. */
     private fun verifySonyApi(host: String, port: Int): Boolean {
         var conn: HttpURLConnection? = null
         return try {
@@ -565,17 +718,20 @@ class SonyCameraRemote(
         return out.toList()
     }
 
-    /** Scan a /24 subnet: probe port 10000 (old API) + 10010 (new-gen). */
-    private suspend fun scanSubnet(subnet: String, newGenOut: MutableSet<String>): String? = withContext(Dispatchers.IO) {
-        var found: String? = null
+    /** Scan a /24 subnet: probe ports 8080 + 10000 (JSON-RPC) + 10010 (WebSocket). */
+    private suspend fun scanSubnet(subnet: String, newGenOut: MutableSet<String>): Pair<String, Int>? = withContext(Dispatchers.IO) {
+        var found: Pair<String, Int>? = null
         val hosts = (1..254).map { "$subnet.$it" }
         hosts.chunked(32).forEach { batch ->
             if (found != null) return@forEach
             coroutineScope {
                 batch.map { h ->
                     async(Dispatchers.IO) {
+                        if (found == null && probePort(h, SMART_PORT, 300)) {
+                            if (verifySonyApi(h, SMART_PORT)) found = h to SMART_PORT
+                        }
                         if (found == null && probePort(h, DEFAULT_PORT, 300)) {
-                            if (verifySonyApi(h, DEFAULT_PORT)) found = h
+                            if (verifySonyApi(h, DEFAULT_PORT)) found = h to DEFAULT_PORT
                         }
                         if (probePort(h, SOUP_PORT, 300)) newGenOut.add(h)
                     }
@@ -619,15 +775,10 @@ class SonyCameraRemote(
         }
     }
 
-    // ─── NEW-GENERATION protocol (WebSocket, port 10010) ──────────────────
-    // The A7 IV / A7R V / A1 era cameras speak a WebSocket JSON protocol on
-    // port 10010 (used by Sony's Creators' App). We connect and PROBE it:
-    //  - Send getVersions / startRecMode / startLiveview in JSON-RPC shape
-    //    (the new protocol keeps the old method names) in several formats
-    //  - Binary frames are treated as live view JPEGs (with/without header)
-    //  - actTakePicture responses are parsed for photo URLs
-    // Everything the camera says is published to [soupLog] so the UI can
-    // show exactly what worked — and the next iteration can build on it.
+    // ─── NEW-GENERATION WebSocket (port 10010) — LAST-RESORT FALLBACK ─────
+    // Kept from the previous iteration. The classic JSON-RPC API at
+    // 192.168.122.1:8080 (above) is the proven path for the A7 IV; this
+    // WebSocket attempt only runs when no JSON-RPC endpoint answers.
 
     private var soupWs: WebSocket? = null
     @Volatile private var soupConnected = false
@@ -707,7 +858,7 @@ class SonyCameraRemote(
         soupSend(1, "getVersions", JSONArray().put(0))                    // plain JSON-RPC
         soupSend(2, "getCameraStatus", JSONArray().put(0), "request")     // with type field
         soupSend(3, "getVersions", JSONArray().put(0), "request")         // variant combo
-        // Connection sequence — mirrors the OLD API (same method names):
+        // Connection sequence — mirrors the classic API (same method names):
         soupSend(10, "startRecMode", JSONArray(), "request")
         soupSend(11, "startLiveview", JSONArray(), "request")
     }
@@ -720,7 +871,7 @@ class SonyCameraRemote(
             val id = json.optInt("id", -1)
             when (id) {
                 11 -> {
-                    // startLiveview response — old-gen style returns a stream URL
+                    // startLiveview response — classic API returns a stream URL
                     val res = json.opt("result")
                     if (res is JSONArray && res.length() > 0) {
                         val u = res.opt(0)
@@ -760,8 +911,10 @@ class SonyCameraRemote(
         val bitmap = when {
             data.size > 2 && data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte() ->
                 BitmapFactory.decodeByteArray(data, 0, data.size)               // raw JPEG
-            data.size > LV_HEADER_SIZE + 100 && data[0] == LV_START_BYTE ->
-                BitmapFactory.decodeByteArray(data, LV_HEADER_SIZE, data.size - LV_HEADER_SIZE) // 8-byte header
+            data.size > LV_PAYLOAD_HEADER_SIZE + 100 && data[0] == 0xFF.toByte() -> {
+                // Sony liveview packet: 8-byte common header + 128-byte payload header + JPEG
+                decodeSonyPacketPayload(data)
+            }
             else -> null
         }
         if (bitmap != null) {
@@ -772,6 +925,25 @@ class SonyCameraRemote(
                 _connectionState.value = SonyConnectionState.LIVEVIEW_ACTIVE
             }
         }
+    }
+
+    /** Decode a full Sony liveview packet (common header + payload header + JPEG + padding). */
+    private fun decodeSonyPacketPayload(data: ByteArray): Bitmap? {
+        if (data.size <= 8 + LV_PAYLOAD_HEADER_SIZE) return null
+        val ph = data
+        val off = 8 // skip common header
+        val valid =
+            (ph[off].toInt() and 0xFF) == LV_START_CODE_0 &&
+                (ph[off + 1].toInt() and 0xFF) == LV_START_CODE_1 &&
+                (ph[off + 2].toInt() and 0xFF) == LV_START_CODE_2 &&
+                (ph[off + 3].toInt() and 0xFF) == LV_START_CODE_3
+        if (!valid) return null
+        val jpegSize = ((ph[off + 4].toInt() and 0xFF) shl 16) or
+            ((ph[off + 5].toInt() and 0xFF) shl 8) or
+            (ph[off + 6].toInt() and 0xFF)
+        if (jpegSize !in 1..LV_MAX_JPEG) return null
+        if (off + LV_PAYLOAD_HEADER_SIZE + jpegSize > data.size) return null
+        return BitmapFactory.decodeByteArray(data, off + LV_PAYLOAD_HEADER_SIZE, jpegSize)
     }
 
     /** New-gen shutter: actTakePicture over the WebSocket, then HTTP download. */
@@ -818,13 +990,13 @@ class SonyCameraRemote(
 
     /**
      * Trigger the shutter + download the photo. Handles BOTH generations:
-     * new-gen (WebSocket) first, then the old JSON-RPC API.
+     * new-gen (WebSocket) first, then the classic JSON-RPC API.
      */
     suspend fun capturePhoto(): Bitmap? {
         if (soupConnected) {
             val bmp = soupCapturePhoto()
             if (bmp != null) return bmp
-            Log.w(TAG, "capturePhoto: new-gen capture returned nothing — trying old API")
+            Log.w(TAG, "capturePhoto: new-gen capture returned nothing — trying classic API")
         }
         val urls = actTakePicture()
         if (urls.isEmpty()) {
