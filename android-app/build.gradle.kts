@@ -26,8 +26,8 @@ android {
         applicationId = "com.saatiril.andro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 76
-        versionName = "2.5.4-saatiril-andro"
+        versionCode = 77
+        versionName = "2.5.5-saatiril-andro"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -165,6 +165,20 @@ dependencies {
     // (A7 IV+ "Creators' App" protocol, ws://camera:10010) + transitively
     // already present via socket.io-client; pinned explicitly.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // ═══════════════════════════════════════════════════════════════════
+    // AlphaBooth Sony camera engine — VERBATIM BYTECODE
+    // ═══════════════════════════════════════════════════════════════════
+    // com.example.camera.SonyUsbPtpController + SonyWifiCameraClient +
+    // data models, extracted byte-for-byte from the AlphaBooth APK
+    // (classes.dex → dex2jar → this jar). NOT a re-implementation: the
+    // exact compiled AlphaBooth classes run inside Saatiril unmodified —
+    // every PTP opcode, handshake step, endpoint choice and timing is
+    // AlphaBooth's own. See camera/SonyUsbPtp.kt for the thin driver
+    // (it contains NO protocol code, only the exact call pattern of
+    // AlphaBooth's CameraConnectionManager.connectUsbInternal).
+    implementation(files("libs/alphabooth-camera.jar"))
+
 
     // ═══════════════════════════════════════════════════════════════
     // UVCCamera — Direct USB Video Class access for HDMI capture cards
