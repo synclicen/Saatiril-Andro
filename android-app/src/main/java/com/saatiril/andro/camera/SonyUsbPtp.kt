@@ -59,7 +59,10 @@ class SonyUsbPtp(private val context: Context) {
     }
 
     // ── AlphaBooth's REAL engine (verbatim bytecode from the APK) ──────────
-    private val controller = AlphaBoothBridge.createController(context)
+    // Typed Any on purpose: the engine classes were compiled with Kotlin 2.4
+    // and MUST NOT be referenced from this app's Kotlin 1.9 sources — all
+    // access goes through the Java bridge.
+    private val controller: Any = AlphaBoothBridge.createController(context)
 
     // AlphaBooth's CameraConnectionManager runs everything on the scope it is
     // handed (a viewModelScope — Main dispatcher). Mirror that.
@@ -172,7 +175,7 @@ class SonyUsbPtp(private val context: Context) {
         }
 
         @Suppress("UNCHECKED_CAST")
-        val result = raw as? Result<com.example.data.model.CameraExposureInfo>
+        val result = raw as? Result<Any?>
 
         val error = result?.exceptionOrNull()
         if (result == null || error != null) {
@@ -182,11 +185,12 @@ class SonyUsbPtp(private val context: Context) {
         }
 
         val info = result.getOrNull()
-        _model.value = info?.modelName
+        val modelName = AlphaBoothBridge.exposureModelName(info)
+        _model.value = modelName
         val streaming = AlphaBoothBridge.isStreaming(controller).value
         _connectionState.value =
             if (streaming) SonyConnectionState.LIVEVIEW_ACTIVE else SonyConnectionState.CONNECTING
-        onLog("Terhubung: ${info?.modelName ?: "Kamera Sony"} — live view ${if (streaming) "aktif" else "memuat..."}.")
+        onLog("Terhubung: ${modelName ?: "Kamera Sony"} — live view ${if (streaming) "aktif" else "memuat..."}.")
         startUsbRelays()
     }
 
@@ -204,7 +208,8 @@ class SonyUsbPtp(private val context: Context) {
         // exposureRelayJob: controller.exposure.collect { ... modelName }
         exposureRelayJob = scope.launch {
             AlphaBoothBridge.getExposure(controller).collect { info ->
-                if (info != null) _model.value = info.modelName
+                val name = AlphaBoothBridge.exposureModelName(info)
+                if (name != null) _model.value = name
             }
         }
         // AlphaBooth surfaces the controller's SharedFlow directly to its UI;

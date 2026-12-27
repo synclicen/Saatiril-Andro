@@ -1,5 +1,6 @@
 package com.saatiril.andro.camera;
 
+import android.content.Context;
 import android.hardware.usb.UsbDevice;
 
 import com.example.camera.SonyUsbPtpController;
@@ -19,83 +20,92 @@ import kotlinx.coroutines.flow.StateFlow;
 /**
  * JAVA bridge to AlphaBooth's verbatim Sony USB engine.
  *
- * WHY JAVA: the AlphaBooth classes were compiled by a newer Kotlin than the
- * one building this app. Calling its suspend functions directly from Kotlin
- * requires reading Kotlin @Metadata — which an older compiler may refuse.
- * Java sees plain JVM methods and does not care about metadata at all.
+ * WHY JAVA — HARD REQUIREMENT: the AlphaBooth classes were compiled with
+ * Kotlin 2.4.0. This app compiles with Kotlin 1.9, which REFUSES to read
+ * metadata newer than 2.0.0 — any Kotlin-side reference to
+ * com.example.camera.* / com.example.data.model.* is a compile error.
+ * Java sees plain JVM methods and never reads Kotlin metadata, so ALL
+ * access to the engine goes through this class with the controller typed
+ * as plain Object on the Kotlin-facing surface.
  *
  * The three Kotlin-mangled method names (openAndConnect-BWLJW6A,
  * capturePhotoBytes-gIAlu-s, downloadPendingPhysicalPhoto-gIAlu-s) contain
- * hyphens, so they cannot be written as Java identifiers either — those are
- * invoked via reflection (by exact name + parameter types). Everything else
- * is a direct Java call. No camera logic lives here whatsoever.
+ * hyphens and cannot be Java identifiers — invoked via reflection by exact
+ * name + parameter types. Everything else is a direct Java call.
+ * No camera logic lives here whatsoever.
  */
 public final class AlphaBoothBridge {
 
     private AlphaBoothBridge() {}
 
+    private static SonyUsbPtpController engine(Object controller) {
+        return (SonyUsbPtpController) controller;
+    }
+
     // ── Construction ────────────────────────────────────────────────────────
 
-    public static SonyUsbPtpController createController(android.content.Context context) {
+    public static Object createController(Context context) {
         return new SonyUsbPtpController(context);
     }
 
     // ── Clean (non-mangled) API — direct Java calls ─────────────────────────
 
-    public static StateFlow<android.graphics.Bitmap> getLiveFrame(SonyUsbPtpController c) {
-        return c.getLiveFrame();
+    public static StateFlow<android.graphics.Bitmap> getLiveFrame(Object controller) {
+        return engine(controller).getLiveFrame();
     }
 
-    public static StateFlow<CameraExposureInfo> getExposure(SonyUsbPtpController c) {
-        return c.getExposure();
+    /** Raw exposure flow — read the model name via [exposureModelName]. */
+    public static StateFlow<?> getExposure(Object controller) {
+        return engine(controller).getExposure();
     }
 
-    public static StateFlow<Boolean> isStreaming(SonyUsbPtpController c) {
-        return c.isStreaming();
+    public static String exposureModelName(Object exposureInfo) {
+        if (exposureInfo == null) return null;
+        return ((CameraExposureInfo) exposureInfo).getModelName();
     }
 
-    public static SharedFlow<?> getPhysicalShutterEvents(SonyUsbPtpController c) {
-        return c.getPhysicalShutterEvents();
+    public static StateFlow<Boolean> isStreaming(Object controller) {
+        return engine(controller).isStreaming();
     }
 
-    public static StateFlow<?> getDetectedDevices(SonyUsbPtpController c) {
-        return c.getDetectedDevices();
+    public static SharedFlow<?> getPhysicalShutterEvents(Object controller) {
+        return engine(controller).getPhysicalShutterEvents();
     }
 
-    public static UsbDevice findBestCameraDevice(SonyUsbPtpController c, String preferredDeviceName) {
-        return c.findBestCameraDevice(preferredDeviceName);
+    public static UsbDevice findBestCameraDevice(Object controller, String preferredDeviceName) {
+        return engine(controller).findBestCameraDevice(preferredDeviceName);
     }
 
-    public static boolean hasPermission(SonyUsbPtpController c, UsbDevice device) {
-        return c.hasPermission(device);
+    public static boolean hasPermission(Object controller, UsbDevice device) {
+        return engine(controller).hasPermission(device);
     }
 
-    public static void requestPermission(SonyUsbPtpController c, UsbDevice device) {
-        c.requestPermission(device);
+    public static void requestPermission(Object controller, UsbDevice device) {
+        engine(controller).requestPermission(device);
     }
 
-    public static List<?> scanDevices(SonyUsbPtpController c) {
-        return c.scanDevices();
+    public static List<?> scanDevices(Object controller) {
+        return engine(controller).scanDevices();
     }
 
     public static void registerReceiver(
-            SonyUsbPtpController c,
+            Object controller,
             Function2<UsbDevice, Boolean, kotlin.Unit> onPermission,
             Function1<UsbDevice, kotlin.Unit> onDetached) {
-        c.registerReceiver(onPermission, onDetached);
+        engine(controller).registerReceiver(onPermission, onDetached);
     }
 
-    public static void unregisterReceiver(SonyUsbPtpController c) {
-        c.unregisterReceiver();
+    public static void unregisterReceiver(Object controller) {
+        engine(controller).unregisterReceiver();
     }
 
-    public static void restartLiveView(SonyUsbPtpController c, CoroutineScope scope, Function1<String, kotlin.Unit> onLog) {
-        c.restartLiveView(scope, onLog);
+    public static void restartLiveView(Object controller, CoroutineScope scope, Function1<String, kotlin.Unit> onLog) {
+        engine(controller).restartLiveView(scope, onLog);
     }
 
     /** suspend disconnect(onLog) — clean JVM name, direct call with the continuation. */
-    public static Object disconnect(SonyUsbPtpController c, Function1<String, kotlin.Unit> onLog, Continuation<?> cont) {
-        return c.disconnect(onLog, cont);
+    public static Object disconnect(Object controller, Function1<String, kotlin.Unit> onLog, Continuation<?> cont) {
+        return engine(controller).disconnect(onLog, cont);
     }
 
     // ── Kotlin-mangled suspend API — reflection by exact JVM name ───────────
@@ -104,32 +114,32 @@ public final class AlphaBoothBridge {
 
     /** suspend openAndConnect-BWLJW6A(device, scope, onLog): Result<CameraExposureInfo>. */
     public static Object openAndConnect(
-            SonyUsbPtpController c,
+            Object controller,
             UsbDevice device,
             CoroutineScope scope,
             Function1<String, kotlin.Unit> onLog,
             Continuation<?> cont) {
-        return invokeMangled(c, "openAndConnect-BWLJW6A",
+        return invokeMangled(engine(controller), "openAndConnect-BWLJW6A",
                 new Class<?>[]{UsbDevice.class, CoroutineScope.class, Function1.class, Continuation.class},
                 device, scope, onLog, cont);
     }
 
     /** suspend capturePhotoBytes-gIAlu-s(onLog): Result<ByteArray?>. */
     public static Object capturePhotoBytes(
-            SonyUsbPtpController c,
+            Object controller,
             Function1<String, kotlin.Unit> onLog,
             Continuation<?> cont) {
-        return invokeMangled(c, "capturePhotoBytes-gIAlu-s",
+        return invokeMangled(engine(controller), "capturePhotoBytes-gIAlu-s",
                 new Class<?>[]{Function1.class, Continuation.class},
                 onLog, cont);
     }
 
     /** suspend downloadPendingPhysicalPhoto-gIAlu-s(onLog): Result<ByteArray?>. */
     public static Object downloadPendingPhysicalPhoto(
-            SonyUsbPtpController c,
+            Object controller,
             Function1<String, kotlin.Unit> onLog,
             Continuation<?> cont) {
-        return invokeMangled(c, "downloadPendingPhysicalPhoto-gIAlu-s",
+        return invokeMangled(engine(controller), "downloadPendingPhysicalPhoto-gIAlu-s",
                 new Class<?>[]{Function1.class, Continuation.class},
                 onLog, cont);
     }
