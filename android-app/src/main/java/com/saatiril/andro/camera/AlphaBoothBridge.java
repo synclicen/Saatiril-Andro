@@ -18,6 +18,26 @@ import kotlinx.coroutines.flow.SharedFlow;
 import kotlinx.coroutines.flow.StateFlow;
 
 /**
+ * Interprets the RAW underlying value delivered by an AlphaBooth mangled
+ * suspend method (Kotlin value-class suspend ABI) — mirrors exactly what
+ * AlphaBooth's own compiler-generated caller does with
+ * kotlin.Result.exceptionOrNull-impl(rawValue):
+ *   - kotlin.Result.Failure wrapper (how Result.failure(e) is stored) → e
+ *   - a raw Throwable (engine threw / delivered exception) → itself
+ *   - anything else → null = success payload
+ */
+public static Throwable extractFailure(Object rawValue) {
+    if (rawValue == null) return null;
+    if (rawValue instanceof kotlin.Result.Failure) {
+        return ((kotlin.Result.Failure) rawValue).exception;
+    }
+    if (rawValue instanceof Throwable) {
+        return (Throwable) rawValue;
+    }
+    return null;
+}
+
+/**
  * JAVA bridge to AlphaBooth's verbatim Sony USB engine.
  *
  * WHY JAVA — HARD REQUIREMENT: the AlphaBooth classes were compiled with
@@ -143,6 +163,36 @@ public final class AlphaBoothBridge {
         return invokeMangled(engine(controller), "downloadPendingPhysicalPhoto-gIAlu-s",
                 new Class<?>[]{Function1.class, Continuation.class},
                 onLog, cont);
+    }
+
+    /**
+     * Resolve every engine method this driver calls (clean + mangled).
+     * Called once at init so a linkage failure surfaces immediately in the
+     * diagnostics log instead of a silent generic error later.
+     */
+    public static void selfCheck(Object controller) {
+        Class<?> c = engine(controller).getClass();
+        Class<?> usbd = UsbDevice.class;
+        Class<?> scope = CoroutineScope.class;
+        Class<?> fn1 = Function1.class;
+        Class<?> fn2 = Function2.class;
+        Class<?> cont = Continuation.class;
+        c.getConstructor(Context.class);
+        c.getMethod("openAndConnect-BWLJW6A", usbd, scope, fn1, cont);
+        c.getMethod("capturePhotoBytes-gIAlu-s", fn1, cont);
+        c.getMethod("downloadPendingPhysicalPhoto-gIAlu-s", fn1, cont);
+        c.getMethod("findBestCameraDevice", String.class);
+        c.getMethod("disconnect", fn1, cont);
+        c.getMethod("restartLiveView", scope, fn1);
+        c.getMethod("registerReceiver", fn2, fn1);
+        c.getMethod("getLiveFrame");
+        c.getMethod("getExposure");
+        c.getMethod("isStreaming");
+        c.getMethod("getPhysicalShutterEvents");
+        c.getMethod("scanDevices");
+        c.getMethod("hasPermission", usbd);
+        c.getMethod("requestPermission", usbd);
+        c.getMethod("unregisterReceiver");
     }
 
     private static Object invokeMangled(Object target, String name, Class<?>[] paramTypes, Object... args) {

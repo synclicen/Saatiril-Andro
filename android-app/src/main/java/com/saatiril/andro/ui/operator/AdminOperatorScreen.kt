@@ -42,6 +42,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -1356,7 +1357,17 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                         Text("3. Izinkan akses USB saat diminta", style = TextStyle(color = MUTED, fontSize = 7.sp))
                         if (usbDiagLocal.isNotEmpty()) {
                             Spacer(Modifier.height(4.dp))
-                            Text(usbDiagLocal.take(220), style = TextStyle(color = CYAN, fontSize = 7.sp), textAlign = TextAlign.Center)
+                            // Rolling engine log (newest first, up to 40 lines —
+                            // AlphaBooth's addLog pattern). Showing the most recent
+                            // 6 lines (~450 chars) pinpoints exactly which engine
+                            // step stopped when a failure occurs.
+                            Text(
+                                usbDiagLocal.take(450),
+                                style = TextStyle(color = CYAN, fontSize = 6.sp, lineHeight = 8.sp),
+                                textAlign = TextAlign.Start,
+                                maxLines = 7,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
