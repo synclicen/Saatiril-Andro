@@ -77,25 +77,22 @@ jobs:
           echo "Keystore decoded:"
           ls -l saatiril-release.keystore
 
-      - name: Build Full Debug APK
-        run: ./gradlew assembleFullDebug --no-daemon --stacktrace
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Build Full Release APK (signed)
-        run: ./gradlew assembleFullRelease --no-daemon --stacktrace
+      - name: Build Release APK (signed)
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Rename APKs
         run: |
           mkdir -p artifacts
-          # Product flavors: APKs are in flavor-scoped subdirectories
-          DEBUG_APK=$(find android-app/build/outputs/apk/full/debug -name "*.apk" 2>/dev/null | head -1)
+          # Single unified variant (no product flavors): APKs live in apk/debug and apk/release
+          DEBUG_APK=$(find android-app/build/outputs/apk/debug -name "*.apk" 2>/dev/null | head -1)
           if [ -z "$DEBUG_APK" ]; then
-            DEBUG_APK=$(find android-app/build/outputs/apk/debug -name "*.apk" 2>/dev/null | head -1)
+            echo "Debug APK not found"; exit 1
           fi
           cp "$DEBUG_APK" artifacts/saatiril-andro-debug.apk
-          RELEASE_APK=$(find android-app/build/outputs/apk/full/release -name "*.apk" 2>/dev/null | head -1)
-          if [ -z "$RELEASE_APK" ]; then
-            RELEASE_APK=$(find android-app/build/outputs/apk/release -name "*.apk" 2>/dev/null | head -1)
-          fi
+          RELEASE_APK=$(find android-app/build/outputs/apk/release -name "*.apk" 2>/dev/null | head -1)
           if [ -n "$RELEASE_APK" ]; then
             cp "$RELEASE_APK" artifacts/saatiril-andro.apk
           else
@@ -224,13 +221,8 @@ jobs:
             echo ""
             echo "| File | Description |"
             echo "|------|-------------|"
-            echo "| \`saatiril-andro.apk\` | Saatiril Operator — Android release APK |"
-            echo "| \`saatiril-andro-debug.apk\` | Saatiril Operator — Android debug APK |"
-            echo "| \`saatiril-mc.apk\` | Saatiril MC — Android release APK (built by saatiril-mc.yml) |"
-            echo "| \`saatiril-mc-debug.apk\` | Saatiril MC — Android debug APK (built by saatiril-mc.yml) |"
-            echo "| \`saatiril-operator-electron.exe\` | Saatiril Operator — Electron (built by saatiril-electron-clients.yml) |"
-            echo "| \`saatiril-mc-electron.exe\` | Saatiril MC — Electron (built by saatiril-electron-clients.yml) |"
-            echo "| \`saatiril-portable.exe\` | Saatiril Operator — portable Windows (built by saatiril-win.yml, bundled ffmpeg) |"
+            echo "| \`saatiril-andro.apk\` | Saatiril Andro — Android release APK (Admin + MC + Operator unified) |"
+            echo "| \`saatiril-andro-debug.apk\` | Saatiril Andro — Android debug APK |"
             echo ""
             echo "---"
             echo ""
