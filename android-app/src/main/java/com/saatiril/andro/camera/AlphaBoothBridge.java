@@ -171,28 +171,32 @@ public final class AlphaBoothBridge {
      * diagnostics log instead of a silent generic error later.
      */
     public static void selfCheck(Object controller) {
-        Class<?> c = engine(controller).getClass();
-        Class<?> usbd = UsbDevice.class;
-        Class<?> scope = CoroutineScope.class;
-        Class<?> fn1 = Function1.class;
-        Class<?> fn2 = Function2.class;
-        Class<?> cont = Continuation.class;
-        c.getConstructor(Context.class);
-        c.getMethod("openAndConnect-BWLJW6A", usbd, scope, fn1, cont);
-        c.getMethod("capturePhotoBytes-gIAlu-s", fn1, cont);
-        c.getMethod("downloadPendingPhysicalPhoto-gIAlu-s", fn1, cont);
-        c.getMethod("findBestCameraDevice", String.class);
-        c.getMethod("disconnect", fn1, cont);
-        c.getMethod("restartLiveView", scope, fn1);
-        c.getMethod("registerReceiver", fn2, fn1);
-        c.getMethod("getLiveFrame");
-        c.getMethod("getExposure");
-        c.getMethod("isStreaming");
-        c.getMethod("getPhysicalShutterEvents");
-        c.getMethod("scanDevices");
-        c.getMethod("hasPermission", usbd);
-        c.getMethod("requestPermission", usbd);
-        c.getMethod("unregisterReceiver");
+        try {
+            Class<?> c = engine(controller).getClass();
+            Class<?> usbd = UsbDevice.class;
+            Class<?> scope = CoroutineScope.class;
+            Class<?> fn1 = Function1.class;
+            Class<?> fn2 = Function2.class;
+            Class<?> cont = Continuation.class;
+            c.getConstructor(Context.class);
+            c.getMethod("openAndConnect-BWLJW6A", usbd, scope, fn1, cont);
+            c.getMethod("capturePhotoBytes-gIAlu-s", fn1, cont);
+            c.getMethod("downloadPendingPhysicalPhoto-gIAlu-s", fn1, cont);
+            c.getMethod("findBestCameraDevice", String.class);
+            c.getMethod("disconnect", fn1, cont);
+            c.getMethod("restartLiveView", scope, fn1);
+            c.getMethod("registerReceiver", fn2, fn1);
+            c.getMethod("getLiveFrame");
+            c.getMethod("getExposure");
+            c.getMethod("isStreaming");
+            c.getMethod("getPhysicalShutterEvents");
+            c.getMethod("scanDevices");
+            c.getMethod("hasPermission", usbd);
+            c.getMethod("requestPermission", usbd);
+            c.getMethod("unregisterReceiver");
+        } catch (NoSuchMethodException e) {
+            throw new IllegalStateException("AlphaBooth engine linkage broken: " + e.getMessage(), e);
+        }
     }
 
     private static Object invokeMangled(Object target, String name, Class<?>[] paramTypes, Object... args) {
