@@ -18,26 +18,6 @@ import kotlinx.coroutines.flow.SharedFlow;
 import kotlinx.coroutines.flow.StateFlow;
 
 /**
- * Interprets the RAW underlying value delivered by an AlphaBooth mangled
- * suspend method (Kotlin value-class suspend ABI) — mirrors exactly what
- * AlphaBooth's own compiler-generated caller does with
- * kotlin.Result.exceptionOrNull-impl(rawValue):
- *   - kotlin.Result.Failure wrapper (how Result.failure(e) is stored) → e
- *   - a raw Throwable (engine threw / delivered exception) → itself
- *   - anything else → null = success payload
- */
-public static Throwable extractFailure(Object rawValue) {
-    if (rawValue == null) return null;
-    if (rawValue instanceof kotlin.Result.Failure) {
-        return ((kotlin.Result.Failure) rawValue).exception;
-    }
-    if (rawValue instanceof Throwable) {
-        return (Throwable) rawValue;
-    }
-    return null;
-}
-
-/**
  * JAVA bridge to AlphaBooth's verbatim Sony USB engine.
  *
  * WHY JAVA — HARD REQUIREMENT: the AlphaBooth classes were compiled with
@@ -57,6 +37,26 @@ public static Throwable extractFailure(Object rawValue) {
 public final class AlphaBoothBridge {
 
     private AlphaBoothBridge() {}
+
+    /**
+     * Interprets the RAW underlying value delivered by an AlphaBooth mangled
+     * suspend method (Kotlin value-class suspend ABI) — mirrors exactly what
+     * AlphaBooth's own compiler-generated caller does with
+     * kotlin.Result.exceptionOrNull-impl(rawValue):
+     *   - kotlin.Result.Failure wrapper (how Result.failure(e) is stored) → e
+     *   - a raw Throwable (engine threw / delivered exception) → itself
+     *   - anything else → null = success payload
+     */
+    public static Throwable extractFailure(Object rawValue) {
+        if (rawValue == null) return null;
+        if (rawValue instanceof kotlin.Result.Failure) {
+            return ((kotlin.Result.Failure) rawValue).exception;
+        }
+        if (rawValue instanceof Throwable) {
+            return (Throwable) rawValue;
+        }
+        return null;
+    }
 
     private static SonyUsbPtpController engine(Object controller) {
         return (SonyUsbPtpController) controller;
