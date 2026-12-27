@@ -104,7 +104,8 @@ public final class AlphaBoothBridge {
     }
 
     /** suspend disconnect(onLog) — clean JVM name, direct call with the continuation. */
-    public static Object disconnect(Object controller, Function1<String, kotlin.Unit> onLog, Continuation<?> cont) {
+    @SuppressWarnings("unchecked")
+    public static Object disconnect(Object controller, Function1<String, kotlin.Unit> onLog, Continuation<? super kotlin.Unit> cont) {
         return engine(controller).disconnect(onLog, cont);
     }
 
