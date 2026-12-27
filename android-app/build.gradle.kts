@@ -26,13 +26,16 @@ android {
         applicationId = "com.saatiril.andro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 78
-        versionName = "2.5.6-saatiril-andro"
+        versionCode = 77
+        versionName = "2.5.5-saatiril-andro"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
+
+        // Single unified variant (Admin + MC + Operator) — no product flavors.
+        buildConfigField("boolean", "MC_ONLY", "false")
 
         // ── ABI filter: only include ARM architectures ──
         // Real Android devices are ARM (arm64-v8a, armeabi-v7a).
@@ -45,6 +48,12 @@ android {
     }
 
     signingConfigs {
+        create("debugConfig") {
+            storeFile = file("${rootDir}/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         create("release") {
             if (keystoreProperties.isNotEmpty()) {
                 keyAlias = keystoreProperties["keyAlias"] as String
@@ -55,38 +64,14 @@ android {
         }
     }
 
-    // ── Product Flavors ──
-    // 'full' = Admin + MC + Operator (all roles, license required)
-    // 'mc'   = MC-only (BLE Remote only, no license, no Admin/Operator access)
-    flavorDimensions += "distribution"
-    productFlavors {
-        create("full") {
-            dimension = "distribution"
-            buildConfigField("boolean", "MC_ONLY", "false")
-            resValue("string", "app_name", "Saatiril Andro")
-        }
-        create("mc") {
-            dimension = "distribution"
-            applicationIdSuffix = ".mc"
-            versionNameSuffix = "-mc"
-            buildConfigField("boolean", "MC_ONLY", "true")
-            resValue("string", "app_name", "Saatiril MC")
-        }
-    }
-
     buildTypes {
         debug {
             // Debug also benefits from ABI filter (same ndk config applies)
             isMinifyEnabled = false
-            // ── Sign debug APKs with the SAME release keystore ──
-            // This ensures debug and release APKs have IDENTICAL signatures,
-            // so users can switch between them (or update from debug to
-            // release) WITHOUT uninstalling first. Without this, debug builds
-            // are signed with the auto-generated debug keystore (random per
-            // machine/CI run) → "app not installed as package appears to be
-            // invalid" when updating from a debug build to a release build.
-            if (keystoreProperties.isNotEmpty()) {
-                signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (keystoreProperties.isNotEmpty()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debugConfig")
             }
         }
         release {
@@ -103,7 +88,11 @@ android {
                 "proguard-rules.pro"
             )
             // Sign the release APK so Android 7+ will install it.
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (keystoreProperties.isNotEmpty()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debugConfig")
+            }
         }
     }
 
@@ -166,18 +155,8 @@ dependencies {
     // already present via socket.io-client; pinned explicitly.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
-    // ═══════════════════════════════════════════════════════════════════
-    // AlphaBooth Sony camera engine — VERBATIM BYTECODE
-    // ═══════════════════════════════════════════════════════════════════
-    // com.example.camera.SonyUsbPtpController + SonyWifiCameraClient +
-    // data models, extracted byte-for-byte from the AlphaBooth APK
-    // (classes.dex → dex2jar → this jar). NOT a re-implementation: the
-    // exact compiled AlphaBooth classes run inside Saatiril unmodified —
-    // every PTP opcode, handshake step, endpoint choice and timing is
-    // AlphaBooth's own. See camera/SonyUsbPtp.kt for the thin driver
-    // (it contains NO protocol code, only the exact call pattern of
-    // AlphaBooth's CameraConnectionManager.connectUsbInternal).
-    implementation(files("libs/alphabooth-camera.jar"))
+    // Sony USB PTP camera engine is now implemented natively in Kotlin
+    // (camera/SonyUsbPtpController.kt, based on Aray2 + ILCE-7M4 fixes).
 
 
     // ═══════════════════════════════════════════════════════════════

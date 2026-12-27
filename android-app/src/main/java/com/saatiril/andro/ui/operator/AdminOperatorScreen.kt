@@ -42,7 +42,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -140,6 +139,7 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
     val sonyUsbState by viewModel.sonyUsbState.collectAsState()
     val sonyUsbModel by viewModel.sonyUsbModel.collectAsState()
     val sonyUsbDiagnostics by viewModel.sonyUsbDiagnostics.collectAsState()
+    val sonyUsbDiagnosticLogs by viewModel.sonyUsbDiagnosticLogs.collectAsState()
     // Last PTP live-status line (fps / response code / hint) — rendered ON the
     // camera panel so a black Sony live view is never silent (AlphaBooth-style
     // exposure hint on the preview).
@@ -1324,24 +1324,29 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                 // ── Sony USB connecting / guidance panel — the cable is in but
                 // the PTP session / live view isn't up yet: show the state +
                 // the PTP layer's rolling diagnostics (handshake phases, etc.).
-                if (sonyUsbMode && sonyUsbState != SonyConnectionState.LIVEVIEW_ACTIVE) {
+                if (sonyUsbMode && (usbFrameLocal == null || sonyUsbState == SonyConnectionState.ERROR)) {
                     val usbModelLocal = sonyUsbModel
                     val usbDiagLocal = sonyUsbDiagnostics
+                    val usbLogsLocal = sonyUsbDiagnosticLogs.take(4)
                     Column(
                         modifier = Modifier.align(Alignment.Center)
                             .fillMaxWidth(0.92f)
-                            .background(BG.copy(alpha = 0.88f), RoundedCornerShape(8.dp))
+                            .background(BG.copy(alpha = 0.90f), RoundedCornerShape(8.dp))
                             .border(1.dp, GOLD.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = GOLD, strokeWidth = 2.dp)
+                            if (sonyUsbState == SonyConnectionState.ERROR) {
+                                Text("⚠", style = TextStyle(color = Color(0xFFEF4444), fontSize = 14.sp))
+                            } else {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = GOLD, strokeWidth = 2.dp)
+                            }
                             Text(
                                 when (sonyUsbState) {
-                                    SonyConnectionState.CONNECTING -> "Sony USB — menunggu izin / membuka sesi PTP..."
+                                    SonyConnectionState.CONNECTING -> "Sony USB — menunggu sesi PTP / Live View..."
                                     SonyConnectionState.ERROR -> "Sony USB — koneksi gagal (lihat diagnosa)"
-                                    else -> "Sony USB — menghubungkan..."
+                                    else -> "Sony USB — menunggu frame Live View..."
                                 },
                                 style = TextStyle(color = GOLD, fontSize = 9.sp, fontWeight = FontWeight.Bold),
                                 textAlign = TextAlign.Center
@@ -1352,22 +1357,50 @@ fun AdminOperatorScreen(viewModel: AdminViewModel, modifier: Modifier = Modifier
                             Text("Kamera: $usbModelLocal (PC Remote)", style = TextStyle(color = AMBER, fontSize = 8.sp), textAlign = TextAlign.Center)
                         }
                         Spacer(Modifier.height(4.dp))
-                        Text("1. Colok kabel USB-C ke kamera & HP (OTG)", style = TextStyle(color = MUTED, fontSize = 7.sp))
-                        Text("2. Kamera: USB Connection → PC Remote (PC Control)", style = TextStyle(color = MUTED, fontSize = 7.sp))
-                        Text("3. Izinkan akses USB saat diminta", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        Text("1. Kabel USB-C data → HP (OTG) & Sony A7", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        Text("2. Kamera: USB Connection = PC Remote, Method = USB", style = TextStyle(color = MUTED, fontSize = 7.sp))
+                        Text("3. Mode Foto (bukan Playback/Menu) & izinkan USB", style = TextStyle(color = MUTED, fontSize = 7.sp))
                         if (usbDiagLocal.isNotEmpty()) {
                             Spacer(Modifier.height(4.dp))
-                            // Rolling engine log (newest first, up to 40 lines —
-                            // AlphaBooth's addLog pattern). Showing the most recent
-                            // 6 lines (~450 chars) pinpoints exactly which engine
-                            // step stopped when a failure occurs.
-                            Text(
-                                usbDiagLocal.take(450),
-                                style = TextStyle(color = CYAN, fontSize = 6.sp, lineHeight = 8.sp),
-                                textAlign = TextAlign.Start,
-                                maxLines = 7,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Text(usbDiagLocal.take(240), style = TextStyle(color = CYAN, fontSize = 7.sp), textAlign = TextAlign.Center)
+                        }
+                        if (usbLogsLocal.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Column(
+                                modifier = Modifier.fillMaxWidth()
+                                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(1.dp)
+                            ) {
+                                usbLogsLocal.forEach { line ->
+                                    Text(
+                                        line.take(110),
+                                        style = TextStyle(color = MUTED.copy(alpha = 0.9f), fontSize = 6.5.sp)
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                onClick = { viewModel.retrySonyUsbLiveView() },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = CARD, contentColor = GOLD),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text("Muat Ulang LV", fontSize = 8.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                            Button(
+                                onClick = { viewModel.reconnectSonyUsb() },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = GOLD, contentColor = BG),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text("Sambung Ulang", fontSize = 8.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
                         }
                     }
                 }

@@ -157,6 +157,8 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     val sonyUsbModel: StateFlow<String?> = sonyUsbPtp.model
     /** Rolling diagnostics from the PTP layer (shown in the operator UI). */
     val sonyUsbDiagnostics: StateFlow<String> = sonyUsbPtp.diagnostics
+    /** Timestamped rolling log entries from the Sony USB PTP controller. */
+    val sonyUsbDiagnosticLogs: StateFlow<List<String>> = sonyUsbPtp.diagnosticLogs
     /** Last live-view status line ("Live 1616×1080 @ 25 fps" / response code hint) —
      *  shown ON the camera panel so a black live view is never mute. */
     val sonyUsbLiveStatus: StateFlow<String> = sonyUsbPtp.liveStatus
@@ -247,6 +249,21 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshUsbDevices() {
         sonyUsbPtp.scanDevices()
         refreshAvailableCameras()
+    }
+
+    /** Retry Sony USB live view polling + SDIO handshake without unplugging the cable. */
+    fun retrySonyUsbLiveView() {
+        Log.i(TAG, "Sony USB: retrying live view")
+        sonyUsbPtp.restartLiveView()
+    }
+
+    /** Force a clean reconnect of the Sony USB PTP session. */
+    fun reconnectSonyUsb() {
+        _sonyWifiMode.value = false
+        sonyCameraRemote.stopAutoConnect()
+        _sonyUsbMode.value = true
+        Log.i(TAG, "Sony USB: reconnecting PTP session")
+        sonyUsbPtp.requestConnect(null)
     }
 
     /** Toggle DSLR Hot Folder (MediaStore import) mode. */

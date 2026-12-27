@@ -646,6 +646,19 @@ class UVCCameraManager(private val context: Context) {
     // ═══════════════════════════════════════════════════════════════
 
     private fun isUVCDevice(device: UsbDevice): Boolean {
+        // Never hijack a Sony Alpha camera in PTP / PC Remote mode (class 0x06);
+        // SonyUsbPtpController owns that interface. If the user switches the
+        // Sony camera to USB Streaming (UVC only, no class 0x06), it still passes.
+        if (device.vendorId == 0x054C) {
+            val hasPtp = (0 until device.interfaceCount).any {
+                device.getInterface(it).interfaceClass == 6
+            }
+            if (hasPtp) {
+                Log.i(TAG, "Skipping Sony PTP camera (VID:0x054C) in UVC detector")
+                return false
+            }
+        }
+
         // Check by interface class (UVC = Video class)
         for (i in 0 until device.interfaceCount) {
             val iface = device.getInterface(i)

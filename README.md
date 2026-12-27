@@ -93,17 +93,16 @@ Events relayed (matching the Node server): `identify`, `auth-success`,
 
 ## Build
 
-Requirements: JDK 17, Android SDK 34, Kotlin 1.9.22, AGP 8.2.2.
+Requirements: Kotlin 1.9.22, AGP 8.2.2, Gradle 8.5, Android SDK 34 (`compileSdk 34`, `minSdk 24`, `targetSdk 34`).
+
+The project builds as a single unified Android variant (`com.saatiril.andro`, including Admin, MC, and Operator roles) signed with `debug.keystore` by default when `keystore.properties` is not present:
 
 ```bash
-echo "sdk.dir=$ANDROID_HOME" > local.properties
-./gradlew assembleDebug        # → app/build/outputs/apk/debug/app-debug.apk
-./gradlew assembleRelease      # → app/build/outputs/apk/release/app-release-unsigned.apk
+./gradlew assembleDebug        # → android-app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleRelease      # → android-app/build/outputs/apk/release/app-release.apk
 ```
 
-CI builds both debug + release APKs on every push to `main` and publishes
-them to the `latest` GitHub Release. See
-[.github/workflows/build-android.yml](.github/workflows/build-android.yml).
+See [.github/workflows/build-android.yml](.github/workflows/build-android.yml) for CI build details.
 
 ## Compatibility
 
